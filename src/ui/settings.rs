@@ -402,6 +402,16 @@ impl SettingsView {
         cx.notify();
     }
 
+    fn add_channel(&mut self, platform: Platform, window: &mut Window, cx: &mut Context<Self>) {
+        let dest = self.main.update(cx, |m, cx| {
+            let dest = m.config.add_destination(platform);
+            m.settings_changed(cx);
+            dest
+        });
+        self.add_dest_inputs(&dest, window, cx);
+        self.expanded = Some(dest.id);
+    }
+
     fn add_vertical(&mut self, platform: Platform, window: &mut Window, cx: &mut Context<Self>) {
         let dest = self.main.update(cx, |m, cx| {
             let dest = m.config.add_vertical_destination(platform);
@@ -748,6 +758,28 @@ impl SettingsView {
         let last = dests.len().saturating_sub(1);
         let rows: Vec<AnyElement> =
             dests.iter().enumerate().filter_map(|(ix, dest)| self.dest_row(ix, ix == 0, ix == last, dest, cx)).collect();
+        let add_channel = {
+            let view = cx.entity().downgrade();
+            Button::new("add-channel")
+                .outline()
+                .small()
+                .icon(IconName::Plus)
+                .label(tr("Añadir canal", "Add channel"))
+                .dropdown_caret(true)
+                .tooltip(tr(
+                    "Añade otro canal o cuenta para emitir a varias cuentas de la misma plataforma",
+                    "Add another channel or account to stream to multiple channels on the same platform",
+                ))
+                .dropdown_menu(move |mut menu, _, _| {
+                    for platform in Platform::ALL {
+                        let view = view.clone();
+                        menu = menu.item(PopupMenuItem::new(platform.label()).on_click(move |_, window, cx| {
+                            view.update(cx, |this, cx| this.add_channel(platform, window, cx)).ok();
+                        }));
+                    }
+                    menu
+                })
+        };
         let add_custom = Button::new("add-custom")
             .outline()
             .small()
@@ -777,7 +809,15 @@ impl SettingsView {
                             .child(footnote(trf!("{active} de {} activos", "{active} of {} on", dests.len()), cx)),
                     )
                     .child(card(rows, cx))
-                    .child(h_flex().gap_2().pt_1().child(add_custom).when(!has_youtube_vertical, |el| el.child(add_youtube_vertical))),
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .flex_wrap()
+                            .pt_1()
+                            .child(add_channel)
+                            .child(add_custom)
+                            .when(!has_youtube_vertical, |el| el.child(add_youtube_vertical)),
+                    ),
             )
             .child(
                 group(
@@ -798,8 +838,8 @@ impl SettingsView {
                 )
                 .child(footnote(
                     tr(
-                        "Las claves se guardan sólo en este Mac (archivo con permisos 600).",
-                        "Keys are stored only on this Mac (file with 600 permissions).",
+                        "Las claves se guardan sólo en este equipo (archivo con permisos 600).",
+                        "Keys are stored only on this computer (file with 600 permissions).",
                     ),
                     cx,
                 )),
@@ -834,9 +874,10 @@ impl SettingsView {
         let primary = m.config.primary_destination(dest.platform).map(|d| d.id) == Some(id);
         let linked = primary && dest.platform == Platform::Twitch;
         let linked_youtube = primary && dest.platform == Platform::YouTube;
-        // Señal extra de una plataforma (p. ej. YouTube vertical): con nombre propio y se puede borrar.
+        // Señal extra de una plataforma (p. ej. segundo canal de Twitch/Kick/YouTube): se puede borrar.
         let extra = !custom && !primary;
-        let named = custom || extra;
+        // Permitir poner nombre personalizado a cualquier destino para distinguir varios canales.
+        let named = true;
         let twitch_options = dest.platform == Platform::Twitch && !extra;
         // En YouTube la clave elige el directo programado: se puede cambiar siempre.
         let key_from_account = linked && m.config.twitch.is_some();
@@ -850,7 +891,7 @@ impl SettingsView {
         } else {
             None
         };
-        let title = if named { dest.name.clone() } else { dest.platform.label().to_string() };
+        let title = if dest.name.trim().is_empty() { dest.platform.label().to_string() } else { dest.name.clone() };
         let (status, status_color) = dest_status(dest, cx);
         // Las esquinas de la tarjeta (radio menos su borde) recortan el fondo al pasar el ratón.
         let radius = theme.radius_lg - px(1.);

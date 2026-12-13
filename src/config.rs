@@ -1662,10 +1662,16 @@ pub struct Config {
     pub scenes: Vec<Scene>,
     pub active_scene: u64,
     pub ui: UiSettings,
-    /// Cuenta de Twitch conectada con «Conectar con Twitch».
+    /// Cuenta de Twitch activa conectada con «Conectar con Twitch».
     pub twitch: Option<TwitchAccount>,
-    /// Canal de YouTube conectado con «Conectar con YouTube».
+    /// Cuentas de Twitch guardadas para alternar entre canales con un clic.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub twitch_accounts: Vec<TwitchAccount>,
+    /// Canal de YouTube activo conectado con «Conectar con YouTube».
     pub youtube: Option<YouTubeAccount>,
+    /// Canales de YouTube guardados para alternar entre cuentas con un clic.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub youtube_accounts: Vec<YouTubeAccount>,
     /// Cliente OAuth de Google con el que se inicia sesión en YouTube.
     pub youtube_client: YouTubeClient,
     /// Botones extra del ratón asignados en Ajustes → Ratón. Funcionan aunque
@@ -1789,7 +1795,9 @@ impl Default for Config {
             active_scene,
             ui: UiSettings::default(),
             twitch: None,
+            twitch_accounts: Vec::new(),
             youtube: None,
+            youtube_accounts: Vec::new(),
             youtube_client: YouTubeClient::default(),
             mouse_buttons: Vec::new(),
             hide_notifications: true,
@@ -1941,6 +1949,17 @@ impl Config {
                 seen_ids.insert(dest.id);
             }
         }
+        // Sincroniza perfiles antiguos que sólo tenían `twitch` / `youtube` sin lista de cuentas.
+        if let Some(acc) = self.twitch.clone()
+            && !self.twitch_accounts.iter().any(|a| a.user_id == acc.user_id)
+        {
+            self.twitch_accounts.push(acc);
+        }
+        if let Some(acc) = self.youtube.clone()
+            && !self.youtube_accounts.iter().any(|a| a.channel_id == acc.channel_id)
+        {
+            self.youtube_accounts.push(acc);
+        }
         for scene in &mut self.scenes {
             if scene.id == 0 || !seen_ids.insert(scene.id) {
                 scene.id = new_id();
@@ -2072,6 +2091,28 @@ impl Config {
         of_platform.find(|d| d.canvas == Canvas::Main).or(first)
     }
 
+    /// Añade un canal/destino adicional para cualquier plataforma (p. ej. un segundo
+    /// canal de Twitch, YouTube, Kick, TikTok, Instagram, X, Facebook o RTMP).
+    pub fn add_destination(&mut self, platform: Platform) -> Destination {
+        let mut dest = Destination::new(platform);
+        let count = self.destinations.iter().filter(|d| d.platform == platform).count();
+        if platform == Platform::Custom {
+            if count > 0 {
+                dest.name = format!("{} {}", platform.label(), count + 1);
+            }
+            self.destinations.push(dest.clone());
+        } else {
+            dest.name = format!("{} {}", platform.label(), count + 1);
+            let at = self
+                .destinations
+                .iter()
+                .rposition(|d| d.platform == platform)
+                .map_or(self.destinations.len(), |ix| ix + 1);
+            self.destinations.insert(at, dest.clone());
+        }
+        dest
+    }
+
     /// Añade, desactivada, una segunda señal de `platform` para el lienzo vertical.
     pub fn add_vertical_destination(&mut self, platform: Platform) -> Destination {
         let mut dest = Destination::new(platform);
@@ -2081,6 +2122,80 @@ impl Config {
         let at = self.destinations.iter().rposition(|d| d.platform == platform).map_or(self.destinations.len(), |ix| ix + 1);
         self.destinations.insert(at, dest.clone());
         dest
+    }
+
+    /// Guarda o actualiza una cuenta de Twitch y la deja como activa.
+    pub fn save_twitch_account(&mut self, account: TwitchAccount) {
+        if let Some(existing) = self.twitch_accounts.iter_mut().find(|a| a.user_id == account.user_id) {
+            *existing = account.clone();
+        } else {
+            self.twitch_accounts.push(account.clone());
+        }
+        self.twitch = Some(account);
+    }
+
+    /// Actualiza los tokens de la cuenta de Twitch activa y su copia guardada.
+    pub fn update_twitch_tokens(&mut self, access: &str, refresh: &str) -> bool {
+        let Some(acc) = self.twitch.as_mut() else { return false };
+        if acc.access_token == access && acc.refresh_token == refresh {
+            return false;
+        }
+        acc.access_token = access.to_string();
+        acc.refresh_token = refresh.to_string();
+        let uid = acc.user_id.clone();
+        if let Some(saved) = self.twitch_accounts.iter_mut().find(|a| a.user_id == uid) {
+            saved.access_token = access.to_string();
+            saved.refresh_token = refresh.to_string();
+        }
+        true
+    }
+
+    /// Elimina una cuenta guardada de Twitch (y limpia la activa si coincide).
+    pub fn remove_twitch_account(&mut self, user_id: &str) -> bool {
+        let before = self.twitch_accounts.len();
+        self.twitch_accounts.retain(|a| a.user_id != user_id);
+        let cleared = self.twitch.as_ref().is_some_and(|a| a.user_id == user_id);
+        if cleared {
+            self.twitch = None;
+        }
+        self.twitch_accounts.len() != before || cleared
+    }
+
+    /// Guarda o actualiza un canal de YouTube y lo deja como activo.
+    pub fn save_youtube_account(&mut self, account: YouTubeAccount) {
+        if let Some(existing) = self.youtube_accounts.iter_mut().find(|a| a.channel_id == account.channel_id) {
+            *existing = account.clone();
+        } else {
+            self.youtube_accounts.push(account.clone());
+        }
+        self.youtube = Some(account);
+    }
+
+    /// Actualiza los tokens del canal de YouTube activo y su copia guardada.
+    pub fn update_youtube_tokens(&mut self, access: &str, refresh: &str) -> bool {
+        let Some(acc) = self.youtube.as_mut() else { return false };
+        if acc.access_token == access && acc.refresh_token == refresh {
+            return false;
+        }
+        acc.access_token = access.to_string();
+        acc.refresh_token = refresh.to_string();
+        let cid = acc.channel_id.clone();
+        if let Some(saved) = self.youtube_accounts.iter_mut().find(|a| a.channel_id == cid) {
+            saved.access_token = access.to_string();
+            saved.refresh_token = refresh.to_string();
+        }
+        true
+    }
+
+    /// Elimina un canal guardado de YouTube (y limpia el activo si coincide).
+    pub fn remove_youtube_account(&mut self, channel_id: &str) -> bool {
+        let before = self.youtube_accounts.len();
+        self.youtube_accounts.retain(|a| a.channel_id != channel_id);
+        let cleared = self.youtube.as_ref().is_some_and(|a| a.channel_id == channel_id);
+        if cleared {
+            self.youtube = None;
+        }
+        self.youtube_accounts.len() != before || cleared
     }
 
     pub fn dest_canvas(&self, dest: &Destination) -> Canvas {
@@ -2622,5 +2737,68 @@ mod countdown_tests {
         old.save_seq(old_seq).unwrap();
         let loaded = Config::load();
         assert_eq!(loaded.scenes[0].name, "Nueva");
+    }
+
+    #[core::prelude::v1::test]
+    fn add_destination_supports_multiple_channels_per_platform() {
+        let mut cfg = Config::default();
+        let t2 = cfg.add_destination(Platform::Twitch);
+        let t3 = cfg.add_destination(Platform::Twitch);
+        let k2 = cfg.add_destination(Platform::Kick);
+        assert_eq!(t2.name, "Twitch 2");
+        assert_eq!(t3.name, "Twitch 3");
+        assert_eq!(k2.name, "Kick 2");
+        assert_ne!(t2.id, t3.id);
+        let twitch_count = cfg.destinations.iter().filter(|d| d.platform == Platform::Twitch).count();
+        assert_eq!(twitch_count, 3);
+    }
+
+    #[core::prelude::v1::test]
+    fn saved_accounts_support_multiple_channels_and_token_updates() {
+        let mut cfg = Config::default();
+        let a1 = TwitchAccount {
+            user_id: "1".into(),
+            login: "canal_uno".into(),
+            display_name: "Canal Uno".into(),
+            access_token: "a1".into(),
+            refresh_token: "r1".into(),
+        };
+        let a2 = TwitchAccount {
+            user_id: "2".into(),
+            login: "canal_dos".into(),
+            display_name: "Canal Dos".into(),
+            access_token: "a2".into(),
+            refresh_token: "r2".into(),
+        };
+        cfg.save_twitch_account(a1);
+        cfg.save_twitch_account(a2);
+        assert_eq!(cfg.twitch_accounts.len(), 2);
+        assert_eq!(cfg.twitch.as_ref().unwrap().user_id, "2");
+        assert!(cfg.update_twitch_tokens("a2_new", "r2_new"));
+        assert_eq!(cfg.twitch_accounts[1].access_token, "a2_new");
+        assert!(cfg.remove_twitch_account("2"));
+        assert!(cfg.twitch.is_none());
+        assert_eq!(cfg.twitch_accounts.len(), 1);
+
+        let y1 = YouTubeAccount {
+            channel_id: "UC1".into(),
+            title: "YT Principal".into(),
+            access_token: "ya1".into(),
+            refresh_token: "yr1".into(),
+        };
+        let y2 = YouTubeAccount {
+            channel_id: "UC2".into(),
+            title: "YT Secundario".into(),
+            access_token: "ya2".into(),
+            refresh_token: "yr2".into(),
+        };
+        cfg.save_youtube_account(y1);
+        cfg.save_youtube_account(y2);
+        assert_eq!(cfg.youtube_accounts.len(), 2);
+        assert!(cfg.update_youtube_tokens("ya2_new", "yr2_new"));
+        assert_eq!(cfg.youtube_accounts[1].access_token, "ya2_new");
+        assert!(cfg.remove_youtube_account("UC1"));
+        assert_eq!(cfg.youtube_accounts.len(), 1);
+        assert_eq!(cfg.youtube.as_ref().unwrap().channel_id, "UC2");
     }
 }

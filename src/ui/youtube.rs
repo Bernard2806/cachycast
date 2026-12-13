@@ -11,7 +11,7 @@ use crate::youtube::chat::{self as yt_chat, Event, Status};
 use crate::youtube::{self, api};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::notification::Notification;
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, IconName, Sizable as _, StyledExt as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use std::sync::Arc;
@@ -134,14 +134,7 @@ impl YouTube {
                         if this.session != session {
                             return false;
                         }
-                        this.update_main(cx, move |m| match m.config.youtube.as_mut() {
-                            Some(acc) if acc.access_token != access || acc.refresh_token != refresh => {
-                                acc.access_token = access;
-                                acc.refresh_token = refresh;
-                                true
-                            }
-                            _ => false,
-                        });
+                        this.update_main(cx, move |m| m.config.update_youtube_tokens(&access, &refresh));
                         true
                     })
                     .unwrap_or(false);
@@ -296,7 +289,7 @@ impl YouTube {
         self.cancel = None;
         let key_ok = ingest.is_ok();
         self.update_main(cx, move |m| {
-            m.config.youtube = Some(account);
+            m.config.save_youtube_account(account);
             m.config.ui.twitch_panel = true;
             if let Ok(ingest) = ingest.as_ref() {
                 apply_ingest(m, ingest.clone(), true);
@@ -338,7 +331,69 @@ impl YouTube {
         self.expired = false;
         self.status = Status::Waiting;
         self.chat.update(cx, |c, cx| c.remove_platform(Platform::YouTube, cx));
-        self.update_main(cx, |m| m.config.youtube.take().is_some());
+        self.update_main(cx, |m| {
+            let active_id = m.config.youtube.as_ref().map(|a| a.channel_id.clone());
+            match active_id {
+                Some(id) => m.config.remove_youtube_account(&id),
+                None => false,
+            }
+        });
+        cx.notify();
+    }
+
+    /// Cambia a otro canal de YouTube guardado sin repetir OAuth.
+    pub fn switch_account(&mut self, channel_id: &str, cx: &mut Context<Self>) {
+        let Some(main) = self.main.upgrade() else { return };
+        let account = main.read(cx).config.youtube_accounts.iter().find(|a| a.channel_id == channel_id).cloned();
+        let Some(account) = account else { return };
+        if self.channel.as_ref().is_some_and(|c| c.id == account.channel_id) && !self.expired {
+            return;
+        }
+        self.login_attempt += 1;
+        if let Some(cancel) = self.cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.login = Login::Idle;
+        let channel = api::Channel { id: account.channel_id.clone(), title: account.title.clone() };
+        let name = channel.title.clone();
+        let Some(credentials) = self.credentials(cx) else {
+            self.channel = Some(channel);
+            self.expired = true;
+            self.status = Status::Error(tr("falta el Client ID de YouTube", "YouTube Client ID missing").into());
+            cx.notify();
+            return;
+        };
+        let client = Arc::new(api::Client::new(
+            credentials.id,
+            credentials.secret,
+            account.access_token.clone(),
+            account.refresh_token.clone(),
+        ));
+        self.update_main(cx, move |m| {
+            m.config.save_youtube_account(account);
+            m.config.ui.twitch_panel = true;
+            true
+        });
+        self.begin_session(client, channel, false, cx);
+        self.toast(
+            Notification::success(trf!("Cambiado a {name}.", "Switched to {name}.")).title("YouTube"),
+            cx,
+        );
+    }
+
+    /// Elimina un canal de YouTube guardado (si es el activo, cierra sesión).
+    pub fn remove_saved_account(&mut self, channel_id: &str, cx: &mut Context<Self>) {
+        if self.channel.as_ref().is_some_and(|c| c.id == channel_id) {
+            self.logout(cx);
+            return;
+        }
+        let target = channel_id.to_string();
+        let Some(main) = self.main.upgrade() else { return };
+        if let Some(acc) = main.read(cx).config.youtube_accounts.iter().find(|a| a.channel_id == target).cloned() {
+            let token = if acc.refresh_token.is_empty() { acc.access_token } else { acc.refresh_token };
+            ::platform::process::spawn_detached("youtube-revoke", move || api::revoke(&token));
+        }
+        self.update_main(cx, move |m| m.config.remove_youtube_account(&target));
         cx.notify();
     }
 
@@ -364,14 +419,7 @@ impl YouTube {
     pub(super) fn sync_tokens(&self, cx: &mut App) {
         let Some(client) = &self.client else { return };
         let (access, refresh) = client.tokens();
-        self.update_main(cx, move |m| match m.config.youtube.as_mut() {
-            Some(acc) if acc.access_token != access || acc.refresh_token != refresh => {
-                acc.access_token = access;
-                acc.refresh_token = refresh;
-                true
-            }
-            _ => false,
-        });
+        self.update_main(cx, move |m| m.config.update_youtube_tokens(&access, &refresh));
     }
 
     fn api_error(&mut self, error: anyhow::Error, cx: &mut Context<Self>) {
@@ -634,7 +682,7 @@ pub fn settings_block(yt: &Entity<YouTube>, main: &Entity<MainView>, cx: &App) -
             };
             (palette::ok(), trf!("Conectado como {}", "Connected as {}", channel.title), detail)
         };
-        return status_box(color, cx)
+        let status = status_box(color, cx)
             .child(div().flex_none().size(px(8.)).rounded_full().bg(color))
             .child(
                 v_flex()
@@ -662,7 +710,124 @@ pub fn settings_block(yt: &Entity<YouTube>, main: &Entity<MainView>, cx: &App) -
                         }),
                 )
             })
-            .child(Button::new("yt-logout").ghost().small().label(tr("Desconectar", "Disconnect")).on_click(act(YouTube::logout)))
+            .child(Button::new("yt-logout").ghost().small().label(tr("Desconectar", "Disconnect")).on_click(act(YouTube::logout)));
+
+        let saved_accounts = main.read(cx).config.youtube_accounts.clone();
+        let active_id = channel.id.clone();
+        let switcher = {
+            let mut row = h_flex().gap_1p5().flex_wrap().items_center();
+            if saved_accounts.len() > 1 {
+                row = row.child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(tr("Cambiar canal:", "Switch channel:")),
+                );
+                for (i, acc) in saved_accounts.iter().enumerate() {
+                    let is_active = acc.channel_id == active_id;
+                    let cid = acc.channel_id.clone();
+                    let yt_sw = yt.clone();
+                    let label = acc.title.clone();
+                    let btn = Button::new(("yt-acc", i))
+                        .xsmall()
+                        .when(is_active, |b| b.primary())
+                        .when(!is_active, |b| b.outline())
+                        .label(label)
+                        .on_click(move |_, _, cx| {
+                            yt_sw.update(cx, |y, cx| y.switch_account(&cid, cx));
+                        });
+                    row = row.child(btn);
+                    if !is_active {
+                        let cid_rm = acc.channel_id.clone();
+                        let yt_rm = yt.clone();
+                        row = row.child(
+                            Button::new(("yt-acc-rm", i))
+                                .xsmall()
+                                .ghost()
+                                .icon(IconName::Close)
+                                .tooltip(tr("Quitar canal guardado", "Remove saved channel"))
+                                .on_click(move |_, _, cx| {
+                                    yt_rm.update(cx, |y, cx| y.remove_saved_account(&cid_rm, cx));
+                                }),
+                        );
+                    }
+                }
+            }
+            if matches!(t.login, Login::Idle | Login::Failed(_)) {
+                row = row.child(
+                    Button::new("yt-add-account")
+                        .xsmall()
+                        .outline()
+                        .icon(IconName::Plus)
+                        .label(tr("Añadir otro canal", "Add another channel"))
+                        .on_click(act(YouTube::begin_login)),
+                );
+            }
+            row
+        };
+        let extra_login: Option<AnyElement> = match &t.login {
+            Login::Waiting { .. } => {
+                let reopen = {
+                    let yt = yt.clone();
+                    move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                        if let Login::Waiting { url } = &yt.read(cx).login {
+                            let url = url.clone();
+                            cx.open_url(&url);
+                        }
+                    }
+                };
+                Some(
+                    v_flex()
+                        .gap_2()
+                        .px_3()
+                        .py_2p5()
+                        .rounded(theme.radius)
+                        .bg(palette::accent().opacity(0.1))
+                        .child(div().text_sm().child(tr(
+                            "Autoriza CachyCast con tu otro canal de Google en el navegador.",
+                            "Authorize CachyCast with your other Google channel in the browser.",
+                        )))
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    Button::new("yt-add-open")
+                                        .outline()
+                                        .small()
+                                        .icon(lucide("external-link"))
+                                        .label(tr("Abrir de nuevo", "Open again"))
+                                        .on_click(reopen),
+                                )
+                                .child(div().flex_1())
+                                .child(
+                                    Button::new("yt-add-cancel")
+                                        .ghost()
+                                        .small()
+                                        .label(tr("Cancelar", "Cancel"))
+                                        .on_click(act(YouTube::cancel_login)),
+                                ),
+                        )
+                        .into_any_element(),
+                )
+            }
+            Login::Finishing => Some(
+                status_box(palette::accent(), cx)
+                    .child(div().text_sm().child(tr(
+                        "Autorizado. Obteniendo tu canal y la clave de emisión…",
+                        "Authorized. Getting your channel and stream key…",
+                    )))
+                    .child(div().flex_1())
+                    .child(Button::new("yt-add-finishing").ghost().small().loading(true).disabled(true))
+                    .into_any_element(),
+            ),
+            Login::Failed(error) => Some(div().text_xs().text_color(palette::live()).child(error.clone()).into_any_element()),
+            Login::Idle => None,
+        };
+        return v_flex()
+            .gap_2()
+            .child(status)
+            .child(switcher)
+            .when_some(extra_login, |el, block| el.child(block))
             .into_any_element();
     }
     match &t.login {

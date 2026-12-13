@@ -229,14 +229,7 @@ impl Twitch {
                         if this.session != session {
                             return false;
                         }
-                        this.update_main(cx, move |m| match m.config.twitch.as_mut() {
-                            Some(acc) if acc.access_token != access || acc.refresh_token != refresh => {
-                                acc.access_token = access;
-                                acc.refresh_token = refresh;
-                                true
-                            }
-                            _ => false,
-                        });
+                        this.update_main(cx, move |m| m.config.update_twitch_tokens(&access, &refresh));
                         true
                     })
                     .unwrap_or(false);
@@ -407,7 +400,7 @@ impl Twitch {
         self.login = Login::Idle;
         // La clave se configura sola y se abren los paneles de Twitch.
         self.update_main(cx, move |m| {
-            m.config.twitch = Some(account);
+            m.config.save_twitch_account(account);
             m.config.ui.twitch_panel = true;
             apply_stream_key(m, key, true);
             true
@@ -446,7 +439,67 @@ impl Twitch {
         self.channel_error = None;
         self.chat.update(cx, |c, cx| c.remove_platform(Platform::Twitch, cx));
         // La clave de emisión se queda en el destino: se puede seguir emitiendo.
-        self.update_main(cx, |m| m.config.twitch.take().is_some());
+        self.update_main(cx, |m| {
+            let active_id = m.config.twitch.as_ref().map(|a| a.user_id.clone());
+            match active_id {
+                Some(id) => m.config.remove_twitch_account(&id),
+                None => false,
+            }
+        });
+        cx.notify();
+    }
+
+    /// Cambia a otra cuenta de Twitch ya guardada (sin volver a iniciar sesión).
+    pub fn switch_account(&mut self, user_id: &str, cx: &mut Context<Self>) {
+        let Some(main) = self.main.upgrade() else { return };
+        let account = main.read(cx).config.twitch_accounts.iter().find(|a| a.user_id == user_id).cloned();
+        let Some(account) = account else { return };
+        if self.user.as_ref().is_some_and(|u| u.id == account.user_id) && !self.expired {
+            return;
+        }
+        self.login_attempt += 1;
+        self.login = Login::Idle;
+        let user = api::User {
+            id: account.user_id.clone(),
+            login: account.login.clone(),
+            display_name: account.display_name.clone(),
+        };
+        let name = user.display_name.clone();
+        let Some(client_id) = twitch::client_id() else {
+            self.user = Some(user);
+            self.expired = true;
+            self.chat_status = ChatStatus::Disconnected(tr("falta el Client ID de Twitch", "Twitch Client ID missing").into());
+            cx.notify();
+            return;
+        };
+        let client = Arc::new(api::Client::new(client_id, account.access_token.clone(), account.refresh_token.clone()));
+        self.update_main(cx, move |m| {
+            m.config.save_twitch_account(account);
+            m.config.ui.twitch_panel = true;
+            true
+        });
+        self.begin_session(client, user, false, cx);
+        self.toast(
+            Notification::success(trf!("Cambiado a {name}.", "Switched to {name}.")).title("Twitch"),
+            cx,
+        );
+    }
+
+    /// Elimina una cuenta guardada de Twitch (si es la activa, cierra su sesión).
+    pub fn remove_saved_account(&mut self, user_id: &str, cx: &mut Context<Self>) {
+        if self.user.as_ref().is_some_and(|u| u.id == user_id) {
+            self.logout(cx);
+            return;
+        }
+        let target = user_id.to_string();
+        let Some(main) = self.main.upgrade() else { return };
+        if let Some(acc) = main.read(cx).config.twitch_accounts.iter().find(|a| a.user_id == target).cloned()
+            && let Some(client_id) = twitch::client_id()
+        {
+            let token = acc.access_token;
+            ::platform::process::spawn_detached("twitch-revoke", move || api::revoke(&client_id, &token));
+        }
+        self.update_main(cx, move |m| m.config.remove_twitch_account(&target));
         cx.notify();
     }
 
@@ -466,14 +519,7 @@ impl Twitch {
     pub(super) fn sync_tokens(&self, cx: &mut App) {
         let Some(client) = &self.client else { return };
         let (access, refresh) = client.tokens();
-        self.update_main(cx, move |m| match m.config.twitch.as_mut() {
-            Some(acc) if acc.access_token != access || acc.refresh_token != refresh => {
-                acc.access_token = access;
-                acc.refresh_token = refresh;
-                true
-            }
-            _ => false,
-        });
+        self.update_main(cx, move |m| m.config.update_twitch_tokens(&access, &refresh));
     }
 
     fn api_error(&mut self, error: anyhow::Error, cx: &mut Context<Self>) {
@@ -1104,7 +1150,141 @@ pub fn settings_block(twitch: &Entity<Twitch>, main: &Entity<MainView>, cx: &App
                 )
             })
             .child(Button::new("twitch-logout").ghost().small().label(tr("Desconectar", "Disconnect")).on_click(act(Twitch::logout)));
-        return v_flex().gap_2().child(status).child(badges).into_any_element();
+
+        let saved_accounts = main.read(cx).config.twitch_accounts.clone();
+        let active_id = user.id.clone();
+        let switcher = {
+            let mut row = h_flex().gap_1p5().flex_wrap().items_center();
+            if saved_accounts.len() > 1 {
+                row = row.child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(tr("Cambiar cuenta:", "Switch account:")),
+                );
+                for (i, acc) in saved_accounts.iter().enumerate() {
+                    let is_active = acc.user_id == active_id;
+                    let uid = acc.user_id.clone();
+                    let twitch_sw = twitch.clone();
+                    let label = acc.display_name.clone();
+                    let btn = Button::new(("twitch-acc", i))
+                        .xsmall()
+                        .when(is_active, |b| b.primary())
+                        .when(!is_active, |b| b.outline())
+                        .label(label)
+                        .on_click(move |_, _, cx| {
+                            twitch_sw.update(cx, |t, cx| t.switch_account(&uid, cx));
+                        });
+                    row = row.child(btn);
+                    if !is_active {
+                        let uid_rm = acc.user_id.clone();
+                        let twitch_rm = twitch.clone();
+                        row = row.child(
+                            Button::new(("twitch-acc-rm", i))
+                                .xsmall()
+                                .ghost()
+                                .icon(IconName::Close)
+                                .tooltip(tr("Quitar cuenta guardada", "Remove saved account"))
+                                .on_click(move |_, _, cx| {
+                                    twitch_rm.update(cx, |t, cx| t.remove_saved_account(&uid_rm, cx));
+                                }),
+                        );
+                    }
+                }
+            }
+            if matches!(t.login, Login::Idle | Login::Failed(_)) {
+                row = row.child(
+                    Button::new("twitch-add-account")
+                        .xsmall()
+                        .outline()
+                        .icon(IconName::Plus)
+                        .label(tr("Añadir otra cuenta", "Add another account"))
+                        .on_click(act(Twitch::begin_login)),
+                );
+            }
+            row
+        };
+        let extra_login: Option<AnyElement> = match &t.login {
+            Login::Requesting => Some(
+                h_flex()
+                    .child(
+                        Button::new("twitch-add-loading")
+                            .primary()
+                            .small()
+                            .loading(true)
+                            .label(tr("Conectando con Twitch…", "Connecting to Twitch…"))
+                            .disabled(true),
+                    )
+                    .into_any_element(),
+            ),
+            Login::Waiting { user_code, uri } => {
+                let (code, uri) = (user_code.clone(), uri.clone());
+                Some(
+                    v_flex()
+                        .gap_2()
+                        .px_3()
+                        .py_2p5()
+                        .rounded(theme.radius)
+                        .bg(palette::accent().opacity(0.1))
+                        .child(div().text_sm().child(tr(
+                            "Autoriza CachyCast con tu otra cuenta de Twitch en el navegador.",
+                            "Authorize CachyCast with your other Twitch account in the browser.",
+                        )))
+                        .child(
+                            h_flex()
+                                .gap_3()
+                                .child(div().text_xs().text_color(muted).child(tr("Código:", "Code:")))
+                                .child(div().text_lg().font_bold().font_family("Menlo").child(code.clone())),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    Button::new("twitch-add-open")
+                                        .outline()
+                                        .small()
+                                        .icon(lucide("external-link"))
+                                        .label(tr("Abrir de nuevo", "Open again"))
+                                        .on_click(move |_, _, cx| cx.open_url(&uri)),
+                                )
+                                .child(
+                                    Button::new("twitch-add-copy")
+                                        .ghost()
+                                        .small()
+                                        .icon(IconName::Copy)
+                                        .label(tr("Copiar código", "Copy code"))
+                                        .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(code.clone()))),
+                                )
+                                .child(div().flex_1())
+                                .child(
+                                    Button::new("twitch-add-cancel")
+                                        .ghost()
+                                        .small()
+                                        .label(tr("Cancelar", "Cancel"))
+                                        .on_click(act(Twitch::cancel_login)),
+                                ),
+                        )
+                        .into_any_element(),
+                )
+            }
+            Login::Finishing => Some(
+                status_box(palette::accent(), cx)
+                    .child(div().text_sm().child(tr(
+                        "Autorizado. Obteniendo tu canal y la clave de emisión…",
+                        "Authorized. Getting your channel and stream key…",
+                    )))
+                    .into_any_element(),
+            ),
+            Login::Failed(error) => Some(div().text_xs().text_color(palette::live()).child(error.clone()).into_any_element()),
+            Login::Idle => None,
+        };
+        return v_flex()
+            .gap_2()
+            .child(status)
+            .child(switcher)
+            .when_some(extra_login, |el, block| el.child(block))
+            .child(badges)
+            .into_any_element();
     }
     let connect = |label: &'static str| {
         Button::new("twitch-login").primary().small().icon(AppIcon::LogIn.icon()).label(label).on_click(act(Twitch::begin_login))
