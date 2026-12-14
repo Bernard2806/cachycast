@@ -561,6 +561,48 @@ impl MainView {
         }
     }
 
+    /// Activa el grupo de destinos `id` (encendiendo sus canales y apagando el resto)
+    /// y cambia a las cuentas de Twitch/YouTube asociadas si siguen guardadas.
+    pub fn apply_destination_group(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.engine.is_streaming() {
+            window.push_notification(
+                Notification::warning(tr(
+                    "Detén la transmisión antes de cambiar de grupo de destinos.",
+                    "Stop streaming before switching destination groups.",
+                )),
+                cx,
+            );
+            return;
+        }
+        let Some(applied) = self.config.apply_destination_group(id) else {
+            return;
+        };
+        if applied.needs_vertical && !self.config.vertical.enabled {
+            self.set_vertical_enabled(true, cx);
+        }
+        let switch_twitch = applied.twitch_user_id.filter(|uid| {
+            self.config.twitch_accounts.iter().any(|a| a.user_id == *uid)
+                && self.config.twitch.as_ref().is_none_or(|a| a.user_id != *uid)
+        });
+        let switch_youtube = applied.youtube_channel_id.filter(|cid| {
+            self.config.youtube_accounts.iter().any(|a| a.channel_id == *cid)
+                && self.config.youtube.as_ref().is_none_or(|a| a.channel_id != *cid)
+        });
+        if switch_twitch.is_some() || switch_youtube.is_some() {
+            let twitch = self.twitch.downgrade();
+            let youtube = self.youtube.downgrade();
+            cx.defer(move |cx| {
+                if let Some(uid) = switch_twitch {
+                    let _ = twitch.update(cx, |t, cx| t.switch_account(&uid, cx));
+                }
+                if let Some(cid) = switch_youtube {
+                    let _ = youtube.update(cx, |y, cx| y.switch_account(&cid, cx));
+                }
+            });
+        }
+        self.settings_changed(cx);
+    }
+
     pub fn set_transition(&mut self, kind: Option<TransitionKind>, duration_ms: Option<u32>, cx: &mut Context<Self>) {
         if let Some(kind) = kind {
             self.config.transition.kind = kind;
@@ -3859,9 +3901,43 @@ impl Dock {
                 tool("dest-config", IconName::Settings2, tr("Configurar destinos", "Set up destinations"))
                     .on_click(on(main, |m, _: &ClickEvent, window, cx| settings::open(m, window, cx))),
             );
+        let theme = cx.theme();
+        let groups: Vec<_> = m
+            .config
+            .destination_groups
+            .iter()
+            .enumerate()
+            .map(|(ix, g)| {
+                let id = g.id;
+                let active = m.config.group_matches_current(g);
+                let count = g.destination_ids.len();
+                let tip = trf!("{count} destinos en este grupo", "{count} destinations in this group");
+                Button::new(("dock-dest-group", ix))
+                    .xsmall()
+                    .label(g.name.clone())
+                    .tooltip(tip)
+                    .map(|b| if active { b.primary() } else { b.outline() })
+                    .on_click(on(main, move |m, _: &ClickEvent, window, cx| m.apply_destination_group(id, window, cx)))
+            })
+            .collect();
         let rows: Vec<_> =
             m.config.destinations.iter().enumerate().map(|(ix, d)| self.destination_row(ix, d, m, cx)).collect();
-        panel("Destinos", "Destinations", actions, v_flex().size_full().p_1().overflow_y_scrollbar().children(rows), cx)
+        let body = v_flex()
+            .size_full()
+            .when(!groups.is_empty(), |el| {
+                el.child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap_1()
+                        .px_2()
+                        .py_1p5()
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .children(groups),
+                )
+            })
+            .child(v_flex().flex_1().min_h_0().p_1().overflow_y_scrollbar().children(rows));
+        panel("Destinos", "Destinations", actions, body, cx)
     }
 
     /// `hold`: fracción rellena del botón de emisión, que se mantiene pulsado.

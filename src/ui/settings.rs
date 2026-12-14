@@ -37,6 +37,8 @@ pub struct SettingsView {
     bitrate: Entity<InputState>,
     vertical_bitrate: Entity<InputState>,
     record_dir: Entity<InputState>,
+    /// Nombre para guardar un grupo de destinos (p. ej. «CODES», «Personal»).
+    group_name: Entity<InputState>,
     /// Cliente OAuth de YouTube: Client ID y secreto.
     youtube_client: [Entity<InputState>; 2],
     /// Idioma de los textos de ejemplo de los campos (se puede cambiar con Ajustes abierto).
@@ -258,6 +260,12 @@ impl SettingsView {
             }
         }));
         let record_dir = cx.new(|cx| InputState::new(window, cx).default_value(config.output.record_dir.clone()));
+        let group_name = cx.new(|cx| InputState::new(window, cx).placeholder(group_name_placeholder()));
+        subs.push(cx.subscribe_in(&group_name, window, |this: &mut Self, _, ev: &InputEvent, window, cx| match ev {
+            InputEvent::PressEnter { .. } => this.save_group(window, cx),
+            InputEvent::Change => cx.notify(),
+            _ => {}
+        }));
         subs.push(cx.subscribe(&record_dir, |this: &mut Self, state, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
                 let dir = state.read(cx).value().trim().to_string();
@@ -299,6 +307,7 @@ impl SettingsView {
             bitrate,
             vertical_bitrate,
             record_dir,
+            group_name,
             youtube_client,
             english: crate::i18n::is_english(),
             _subs: subs,
@@ -362,6 +371,7 @@ impl SettingsView {
         for (input, text) in self.youtube_client.iter().zip(youtube_client_placeholders()) {
             set(input, text);
         }
+        set(&self.group_name, group_name_placeholder());
     }
 
     /// Crea los campos de destinos nuevos y actualiza las claves o servidores cambiados desde fuera.
@@ -437,9 +447,47 @@ impl SettingsView {
         self.dests.retain(|d| d.id != id);
         self.main.update(cx, |m, cx| {
             m.config.destinations.retain(|d| d.id != id);
+            m.config.prune_destination_from_groups(id);
             m.settings_changed(cx);
         });
     }
+
+    fn save_group(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.group_name.read(cx).value().trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        self.main.update(cx, |m, cx| {
+            if m.config.save_current_as_group(&name).is_some() {
+                m.settings_changed(cx);
+            }
+        });
+        self.group_name.update(cx, |s, cx| s.set_value(String::new(), window, cx));
+        cx.notify();
+    }
+
+    fn update_group(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.main.update(cx, |m, cx| {
+            if m.config.update_group_from_current(id) {
+                m.settings_changed(cx);
+            }
+        });
+        cx.notify();
+    }
+
+    fn remove_group(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.main.update(cx, |m, cx| {
+            if m.config.remove_destination_group(id) {
+                m.settings_changed(cx);
+            }
+        });
+        cx.notify();
+    }
+}
+
+/// Texto de ejemplo del nombre de grupo de destinos.
+fn group_name_placeholder() -> &'static str {
+    tr("Nombre del grupo (p. ej. CODES, Personal)", "Group name (e.g. CODES, Personal)")
 }
 
 /// Textos de ejemplo de los campos de un destino: nombre, servidor y clave.
@@ -796,9 +844,106 @@ impl SettingsView {
                 "A second YouTube stream, with its own key, that gets the vertical canvas",
             ))
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.add_vertical(Platform::YouTube, window, cx)));
+        let groups_data: Vec<_> = {
+            let m = main.read(cx);
+            m.config
+                .destination_groups
+                .iter()
+                .map(|g| (g.id, g.name.clone(), g.destination_ids.len(), m.config.group_matches_current(g)))
+                .collect()
+        };
+        let can_save_group = !self.group_name.read(cx).value().trim().is_empty();
+        let save_group = Button::new("save-dest-group")
+            .outline()
+            .small()
+            .icon(IconName::Plus)
+            .label(tr("Guardar actuales", "Save current"))
+            .disabled(!can_save_group)
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.save_group(window, cx)));
+        let group_items: Vec<AnyElement> = groups_data
+            .into_iter()
+            .enumerate()
+            .map(|(ix, (id, name, count, is_active))| {
+                let main_apply = main.clone();
+                let update_click = cx.listener(move |this, _: &ClickEvent, _, cx| this.update_group(id, cx));
+                let remove_click = cx.listener(move |this, _: &ClickEvent, _, cx| this.remove_group(id, cx));
+                let theme = cx.theme();
+                h_flex()
+                    .gap_1()
+                    .px_1p5()
+                    .py_1()
+                    .rounded(theme.radius)
+                    .border_1()
+                    .border_color(if is_active { palette::accent() } else { theme.border })
+                    .bg(if is_active { palette::accent().opacity(0.10) } else { theme.secondary.opacity(0.4) })
+                    .child(
+                        Button::new(("settings-dest-group", ix))
+                            .xsmall()
+                            .label(format!("{name} ({count})"))
+                            .map(|b| if is_active { b.primary() } else { b.ghost() })
+                            .on_click(on(&main_apply, move |m, _: &ClickEvent, window, cx| {
+                                m.apply_destination_group(id, window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new(("settings-dest-group-sync", ix))
+                            .ghost()
+                            .xsmall()
+                            .icon(lucide("refresh-cw"))
+                            .tooltip(tr(
+                                "Actualizar este grupo con los destinos activos actuales",
+                                "Update this group with currently active destinations",
+                            ))
+                            .on_click(update_click),
+                    )
+                    .child(
+                        Button::new(("settings-dest-group-del", ix))
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Close)
+                            .tooltip(tr("Eliminar grupo", "Delete group"))
+                            .on_click(remove_click),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+        let group_name_input = self.group_name.clone();
         let cx: &App = cx;
+        let mut group_rows: Vec<AnyElement> = vec![
+            h_flex()
+                .gap_2()
+                .px_4()
+                .py_3()
+                .child(div().flex_1().child(Input::new(&group_name_input).small()))
+                .child(save_group)
+                .into_any_element(),
+        ];
+        if !group_items.is_empty() {
+            group_rows.push(
+                h_flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .px_4()
+                    .py_3()
+                    .children(group_items)
+                    .into_any_element(),
+            );
+        }
         v_flex()
             .gap_6()
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(group_title(tr("Grupos de destinos", "Destination groups"), cx))
+                    .child(card(group_rows, cx))
+                    .child(footnote(
+                        tr(
+                            "Activa los canales que quieras, ponle un nombre (p. ej. CODES o Personal) y guárdalo para alternar perfiles con un clic; al elegir un grupo se apagan los demás canales.",
+                            "Enable the channels you want, give the group a name (e.g. CODES or Personal) and save it to switch profiles in one click; picking a group turns off all other channels.",
+                        ),
+                        cx,
+                    )),
+            )
             .child(
                 v_flex()
                     .gap_2()

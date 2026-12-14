@@ -1659,6 +1659,9 @@ pub struct Config {
     pub output: OutputSettings,
     pub audio: AudioSettings,
     pub destinations: Vec<Destination>,
+    /// Grupos de destinos (p. ej. «Personal», «CODES») para alternar varios canales con un clic.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub destination_groups: Vec<DestinationGroup>,
     pub scenes: Vec<Scene>,
     pub active_scene: u64,
     pub ui: UiSettings,
@@ -1744,6 +1747,31 @@ impl YouTubeAccount {
     }
 }
 
+/// Grupo (preset) de destinos: permite alternar con un clic entre perfiles de canales
+/// (por ejemplo «Personal» y «CODES»), encendiendo sus destinos y apagando los demás.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DestinationGroup {
+    pub id: u64,
+    pub name: String,
+    /// IDs de los destinos que quedan activos al aplicar este grupo.
+    #[serde(default)]
+    pub destination_ids: Vec<u64>,
+    /// Cuenta de Twitch asociada al grupo (si había una conectada al guardarlo).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub twitch_user_id: Option<String>,
+    /// Canal de YouTube asociado al grupo (si había uno conectado al guardarlo).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub youtube_channel_id: Option<String>,
+}
+
+/// Resultado de aplicar un [`DestinationGroup`] sobre la configuración.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AppliedGroup {
+    pub needs_vertical: bool,
+    pub twitch_user_id: Option<String>,
+    pub youtube_channel_id: Option<String>,
+}
+
 /// Sesión de Twitch (OAuth, flujo de código de dispositivo). Se guarda con el
 /// resto de la configuración, que ya tiene permisos 600.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1791,6 +1819,7 @@ impl Default for Config {
                 .filter(|p| **p != Platform::Custom)
                 .map(|p| Destination::new(*p))
                 .collect(),
+            destination_groups: Vec::new(),
             scenes: vec![scene],
             active_scene,
             ui: UiSettings::default(),
@@ -1926,6 +1955,7 @@ impl Config {
             .iter()
             .flat_map(|s| std::iter::once(s.id).chain(s.sources.iter().map(|x| x.id)))
             .chain(self.destinations.iter().map(|d| d.id))
+            .chain(self.destination_groups.iter().map(|g| g.id))
             .max()
             .unwrap_or(0);
         new_id();
@@ -1948,6 +1978,14 @@ impl Config {
                 dest.id = new_id();
                 seen_ids.insert(dest.id);
             }
+        }
+        let valid_dest_ids: std::collections::HashSet<u64> = self.destinations.iter().map(|d| d.id).collect();
+        for group in &mut self.destination_groups {
+            if group.id == 0 || !seen_ids.insert(group.id) {
+                group.id = new_id();
+                seen_ids.insert(group.id);
+            }
+            group.destination_ids.retain(|id| valid_dest_ids.contains(id));
         }
         // Sincroniza perfiles antiguos que sólo tenían `twitch` / `youtube` sin lista de cuentas.
         if let Some(acc) = self.twitch.clone()
@@ -2196,6 +2234,102 @@ impl Config {
             self.youtube = None;
         }
         self.youtube_accounts.len() != before || cleared
+    }
+
+    /// Guarda los destinos activos actuales (y las cuentas conectadas de Twitch/YouTube)
+    /// en un grupo con nombre `name`. Si ya existe un grupo con ese mismo nombre,
+    /// lo actualiza en lugar de duplicarlo.
+    pub fn save_current_as_group(&mut self, name: &str) -> Option<DestinationGroup> {
+        let name = name.trim();
+        if name.is_empty() {
+            return None;
+        }
+        let destination_ids: Vec<u64> = self.destinations.iter().filter(|d| d.enabled).map(|d| d.id).collect();
+        let twitch_user_id = self.twitch.as_ref().map(|a| a.user_id.clone());
+        let youtube_channel_id = self.youtube.as_ref().map(|a| a.channel_id.clone());
+        if let Some(existing) = self.destination_groups.iter_mut().find(|g| g.name.eq_ignore_ascii_case(name)) {
+            existing.name = name.to_string();
+            existing.destination_ids = destination_ids;
+            existing.twitch_user_id = twitch_user_id;
+            existing.youtube_channel_id = youtube_channel_id;
+            return Some(existing.clone());
+        }
+        let group = DestinationGroup {
+            id: new_id(),
+            name: name.to_string(),
+            destination_ids,
+            twitch_user_id,
+            youtube_channel_id,
+        };
+        self.destination_groups.push(group.clone());
+        Some(group)
+    }
+
+    /// Actualiza un grupo existente con los destinos y cuentas activos en este momento.
+    pub fn update_group_from_current(&mut self, id: u64) -> bool {
+        let destination_ids: Vec<u64> = self.destinations.iter().filter(|d| d.enabled).map(|d| d.id).collect();
+        let twitch_user_id = self.twitch.as_ref().map(|a| a.user_id.clone());
+        let youtube_channel_id = self.youtube.as_ref().map(|a| a.channel_id.clone());
+        let Some(group) = self.destination_groups.iter_mut().find(|g| g.id == id) else {
+            return false;
+        };
+        group.destination_ids = destination_ids;
+        group.twitch_user_id = twitch_user_id;
+        group.youtube_channel_id = youtube_channel_id;
+        true
+    }
+
+    /// Activa los destinos configurados del grupo `id` y desactiva todos los demás.
+    pub fn apply_destination_group(&mut self, id: u64) -> Option<AppliedGroup> {
+        let group = self.destination_groups.iter().find(|g| g.id == id)?.clone();
+        let mut needs_vertical = false;
+        for dest in &mut self.destinations {
+            let on = group.destination_ids.contains(&dest.id) && dest.is_configured();
+            dest.enabled = on;
+            if on && dest.needs_vertical() {
+                needs_vertical = true;
+            }
+        }
+        Some(AppliedGroup {
+            needs_vertical,
+            twitch_user_id: group.twitch_user_id,
+            youtube_channel_id: group.youtube_channel_id,
+        })
+    }
+
+    /// Elimina un grupo de destinos por su `id`.
+    pub fn remove_destination_group(&mut self, id: u64) -> bool {
+        let before = self.destination_groups.len();
+        self.destination_groups.retain(|g| g.id != id);
+        self.destination_groups.len() != before
+    }
+
+    /// Indica si los destinos y cuentas activos coinciden exactamente con `group`.
+    pub fn group_matches_current(&self, group: &DestinationGroup) -> bool {
+        let dests_match = self.destinations.iter().all(|d| {
+            let expected = group.destination_ids.contains(&d.id) && d.is_configured();
+            d.enabled == expected
+        });
+        let twitch_match = match &group.twitch_user_id {
+            Some(uid) if self.twitch_accounts.iter().any(|a| a.user_id == *uid) => {
+                self.twitch.as_ref().is_some_and(|a| a.user_id == *uid)
+            }
+            _ => true,
+        };
+        let youtube_match = match &group.youtube_channel_id {
+            Some(cid) if self.youtube_accounts.iter().any(|a| a.channel_id == *cid) => {
+                self.youtube.as_ref().is_some_and(|a| a.channel_id == *cid)
+            }
+            _ => true,
+        };
+        dests_match && twitch_match && youtube_match
+    }
+
+    /// Limpia de todos los grupos el `dest_id` de un destino eliminado.
+    pub fn prune_destination_from_groups(&mut self, dest_id: u64) {
+        for group in &mut self.destination_groups {
+            group.destination_ids.retain(|id| *id != dest_id);
+        }
     }
 
     pub fn dest_canvas(&self, dest: &Destination) -> Canvas {
@@ -2800,5 +2934,68 @@ mod countdown_tests {
         assert!(cfg.remove_youtube_account("UC1"));
         assert_eq!(cfg.youtube_accounts.len(), 1);
         assert_eq!(cfg.youtube.as_ref().unwrap().channel_id, "UC2");
+    }
+
+    #[core::prelude::v1::test]
+    fn destination_groups_toggle_sets_of_channels_exclusively() {
+        let mut cfg = Config::default();
+        let tw_personal = cfg.destinations.iter().find(|d| d.platform == Platform::Twitch).unwrap().id;
+        let yt_personal = cfg.destinations.iter().find(|d| d.platform == Platform::YouTube).unwrap().id;
+        let tw_codes = cfg.add_destination(Platform::Twitch).id;
+        let yt_codes = cfg.add_destination(Platform::YouTube).id;
+        let kick_codes = cfg.add_destination(Platform::Kick).id;
+
+        for id in [tw_personal, yt_personal, tw_codes, yt_codes, kick_codes] {
+            let d = cfg.destinations.iter_mut().find(|d| d.id == id).unwrap();
+            d.server = "rtmps://live.example/app".into();
+            d.key = format!("key-{id}");
+        }
+
+        cfg.save_twitch_account(TwitchAccount {
+            user_id: "tw-p".into(),
+            login: "personal".into(),
+            display_name: "Personal".into(),
+            access_token: "a".into(),
+            refresh_token: "r".into(),
+        });
+        for d in &mut cfg.destinations {
+            d.enabled = d.id == tw_personal || d.id == yt_personal;
+        }
+        let personal = cfg.save_current_as_group("Personal").unwrap();
+        assert!(cfg.group_matches_current(&personal));
+
+        cfg.save_twitch_account(TwitchAccount {
+            user_id: "tw-c".into(),
+            login: "codes".into(),
+            display_name: "CODES".into(),
+            access_token: "a2".into(),
+            refresh_token: "r2".into(),
+        });
+        for d in &mut cfg.destinations {
+            d.enabled = matches!(d.id, id if id == tw_codes || id == yt_codes || id == kick_codes);
+        }
+        let codes = cfg.save_current_as_group("CODES").unwrap();
+        assert!(cfg.group_matches_current(&codes));
+        assert!(!cfg.group_matches_current(&personal));
+
+        // Cambiar al grupo Personal apaga automáticamente todos los de CODES y enciende los de Personal.
+        let applied = cfg.apply_destination_group(personal.id).unwrap();
+        assert_eq!(applied.twitch_user_id.as_deref(), Some("tw-p"));
+        let active: Vec<u64> = cfg.destinations.iter().filter(|d| d.enabled).map(|d| d.id).collect();
+        assert_eq!(active.len(), 2);
+        assert!(active.contains(&tw_personal) && active.contains(&yt_personal));
+
+        // Cambiar al grupo CODES hace lo inverso.
+        let applied = cfg.apply_destination_group(codes.id).unwrap();
+        assert_eq!(applied.twitch_user_id.as_deref(), Some("tw-c"));
+        let active: Vec<u64> = cfg.destinations.iter().filter(|d| d.enabled).map(|d| d.id).collect();
+        assert!(active.contains(&tw_codes) && active.contains(&yt_codes) && active.contains(&kick_codes));
+        assert!(!active.contains(&tw_personal) && !active.contains(&yt_personal));
+
+        // Actualizar grupo y eliminar destino limpia referencias.
+        cfg.prune_destination_from_groups(kick_codes);
+        assert!(!cfg.destination_groups.iter().find(|g| g.id == codes.id).unwrap().destination_ids.contains(&kick_codes));
+        assert!(cfg.remove_destination_group(personal.id));
+        assert_eq!(cfg.destination_groups.len(), 1);
     }
 }
