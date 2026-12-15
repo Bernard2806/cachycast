@@ -11,15 +11,16 @@ use super::compositor::{Compositor, MetalResources, SourceFrame, Target};
 use super::enhanced::{EnhancedState, Interleaver};
 use super::flv::{self, MediaPacket, StreamInfo};
 use super::gpu::{EncoderStatus, GpuSampler, GpuStats, Renderer};
-use super::media::VideoControl;
+use super::media::{StingerPlayer, VideoControl};
 use super::output::{BroadcastOptions, Broadcaster, DestState, Headers, OutputWorkers, QueueSample};
 use super::recorder::Recorder;
 use super::segment::Segmenter;
 use super::sys::PixelBuffer;
 use super::video_encoder::{FrameTick, KeyframeNeed, KeyframeRequester, VideoEncoder, VideoEncoderConfig};
 use crate::config::{
-    AudioSettings, Canvas, Config, CountdownState, Destination, EncoderKind, H264Profile, RateControl, Scene, Source,
-    SourceKind, TransitionKind, TransitionSettings, VideoSettings,
+    AudioSettings, Canvas, Config, CountdownState, CustomTransition, Destination, EncoderKind, H264Profile,
+    RateControl, Scene, Source, SourceKind, TransitionKind, TransitionSettings, VideoSettings,
+    resolve_scene_transition,
 };
 use crate::i18n::tr;
 use anyhow::{Result, bail};
@@ -223,12 +224,47 @@ struct CaptureEntry {
     _session: Arc<dyn Any + Send + Sync>,
 }
 
+/// Modo de una transición en curso.
+enum TransitionMode {
+    Blend {
+        duration: Duration,
+        kind: TransitionKind,
+    },
+    Stinger {
+        player: StingerPlayer,
+        vertical_player: Option<StingerPlayer>,
+        transition_point_ms: u64,
+    },
+}
+
 /// Cambio de escena en curso.
 struct Transition {
     from: Arc<Scene>,
     start: Instant,
-    duration: Duration,
-    kind: TransitionKind,
+    mode: TransitionMode,
+}
+
+/// Estado de la transición resuelto para el tick actual del compositor.
+enum TransitionFrame {
+    Blend {
+        from: Arc<Scene>,
+        t: f32,
+        kind: TransitionKind,
+    },
+    Stinger {
+        from: Arc<Scene>,
+        /// Fotograma Stinger por lienzo: `[Main, Vertical]`.
+        overlays: [Option<PixelBuffer>; 2],
+        switched: bool,
+    },
+}
+
+impl TransitionFrame {
+    fn from_scene(&self) -> &Arc<Scene> {
+        match self {
+            TransitionFrame::Blend { from, .. } | TransitionFrame::Stinger { from, .. } => from,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -311,6 +347,7 @@ struct Inner {
     /// Tamaño del lienzo vertical (`None`: desactivado).
     vertical: Mutex<Option<(u32, u32)>>,
     transition: Mutex<TransitionSettings>,
+    custom_transitions: Mutex<Vec<CustomTransition>>,
     active_transition: Mutex<Option<Transition>>,
     /// Lienzos que muestra el preview (por índice de lienzo).
     preview_canvases: Mutex<[bool; 2]>,
@@ -518,15 +555,39 @@ impl Inner {
 
     /// Progreso de la transición en curso. Si acaba de terminar, la quita y
     /// devuelve `ended = true`.
-    fn transition_progress(&self) -> (Option<(Arc<Scene>, f32, TransitionKind)>, bool) {
+    fn transition_progress(&self) -> (Option<TransitionFrame>, bool) {
         let mut active = self.active_transition.lock();
         let Some(transition) = active.as_ref() else { return (None, false) };
-        let t = transition.start.elapsed().as_secs_f32() / transition.duration.as_secs_f32().max(0.001);
-        if t >= 1.0 {
-            *active = None;
-            return (None, true);
+        match &transition.mode {
+            TransitionMode::Blend { duration, kind } => {
+                let t = transition.start.elapsed().as_secs_f32() / duration.as_secs_f32().max(0.001);
+                if t >= 1.0 {
+                    *active = None;
+                    return (None, true);
+                }
+                (Some(TransitionFrame::Blend { from: transition.from.clone(), t, kind: *kind }), false)
+            }
+            TransitionMode::Stinger { player, vertical_player, transition_point_ms } => {
+                let both_done = player.is_finished() && vertical_player.as_ref().is_none_or(StingerPlayer::is_finished);
+                if both_done {
+                    *active = None;
+                    return (None, true);
+                }
+                let (main_overlay, pos_ms) = player.snapshot();
+                let vert_overlay = vertical_player.as_ref().and_then(|vp| vp.snapshot().0);
+                let elapsed = transition.start.elapsed();
+                if (main_overlay.is_none() && vert_overlay.is_none() && elapsed > Duration::from_secs(3))
+                    || elapsed > Duration::from_secs(60)
+                {
+                    log::warn!("Transición Stinger cancelada por tiempo de espera agotado");
+                    *active = None;
+                    return (None, true);
+                }
+                let switched = main_overlay.is_some() && pos_ms >= *transition_point_ms;
+                let overlays = [main_overlay.clone(), vert_overlay.or(main_overlay)];
+                (Some(TransitionFrame::Stinger { from: transition.from.clone(), overlays, switched }), false)
+            }
         }
-        (Some((transition.from.clone(), t, transition.kind)), false)
     }
 }
 
@@ -543,7 +604,8 @@ impl Engine {
             scene_version: AtomicU64::new(1),
             video: Mutex::new(config.video.clone()),
             vertical: Mutex::new(vertical),
-            transition: Mutex::new(config.transition),
+            transition: Mutex::new(config.transition.clone()),
+            custom_transitions: Mutex::new(config.transitions.clone()),
             active_transition: Mutex::new(None),
             preview_canvases: Mutex::new([true, false]),
             consuming: Arc::new(AtomicBool::new(true)),
@@ -650,14 +712,43 @@ impl Engine {
         {
             let mut current = self.inner.scene.lock();
             if current.id != next.id {
-                let settings = *self.inner.transition.lock();
-                let duration = settings.duration();
-                *self.inner.active_transition.lock() = (!duration.is_zero()).then(|| Transition {
-                    from: current.clone(),
-                    start: Instant::now(),
-                    duration,
-                    kind: settings.kind,
-                });
+                let global = self.inner.transition.lock().clone();
+                let custom = self.inner.custom_transitions.lock().clone();
+                let settings = resolve_scene_transition(&next, &global, &custom);
+                let next_transition = if let Some(stinger) = settings.active_stinger() {
+                    if std::path::Path::new(&stinger.path).is_file() {
+                        let audio = Arc::new(super::audio::AudioInput::default());
+                        self.inner.mixer.add_input(&audio);
+                        let player =
+                            StingerPlayer::start(&stinger.path, audio, stinger.muted, stinger.clamped_volume());
+                        let vertical_player = self.inner.vertical.lock().is_some().then(|| {
+                            stinger.vertical_path_opt().filter(|vp| std::path::Path::new(vp).is_file()).map(|vp| {
+                                let silent = Arc::new(super::audio::AudioInput::default());
+                                StingerPlayer::start(vp, silent, true, 0.0)
+                            })
+                        }).flatten();
+                        Some(Transition {
+                            from: current.clone(),
+                            start: Instant::now(),
+                            mode: TransitionMode::Stinger {
+                                player,
+                                vertical_player,
+                                transition_point_ms: u64::from(stinger.transition_point_ms),
+                            },
+                        })
+                    } else {
+                        log::warn!("Archivo de transición Stinger no encontrado: {}", stinger.path);
+                        None
+                    }
+                } else {
+                    let duration = settings.duration();
+                    (!duration.is_zero()).then(|| Transition {
+                        from: current.clone(),
+                        start: Instant::now(),
+                        mode: TransitionMode::Blend { duration, kind: settings.kind },
+                    })
+                };
+                *self.inner.active_transition.lock() = next_transition;
             }
             *current = next;
         }
@@ -689,6 +780,10 @@ impl Engine {
 
     pub fn set_transition(&self, transition: TransitionSettings) {
         *self.inner.transition.lock() = transition;
+    }
+
+    pub fn set_custom_transitions(&self, transitions: Vec<CustomTransition>) {
+        *self.inner.custom_transitions.lock() = transitions;
     }
 
     /// ¿Hay una transición en curso? (Para pruebas e interfaz.)
@@ -1682,11 +1777,24 @@ impl RenderScene {
     }
 }
 
+enum ActiveTransition<'a> {
+    Blend {
+        from: &'a RenderScene,
+        t: f32,
+        kind: TransitionKind,
+    },
+    Stinger {
+        from: &'a RenderScene,
+        overlay: Option<PixelBuffer>,
+        switched: bool,
+    },
+}
+
 /// Encola todos los pases del lienzo en Metal (`commit`) sin bloquear la CPU aún.
 fn submit_scene(
     comp: &mut Compositor,
     scene: &RenderScene,
-    from: Option<(&RenderScene, f32, TransitionKind)>,
+    from: Option<ActiveTransition<'_>>,
     now_ms: u64,
     target: Target,
     preview_size: Option<(u32, u32)>,
@@ -1694,7 +1802,7 @@ fn submit_scene(
 ) -> Option<(super::compositor::PendingRender, Option<Vec<super::compositor::Layer>>)> {
     // Las de un `compose` anterior ya no valen.
     comp.take_twitch_layers();
-    let Some((from, t, kind)) = from else {
+    let Some(active) = from else {
         let mut layers = scene.layers(comp, now_ms);
         on_top_in_preview(comp, target, &mut layers);
         if twitch_only {
@@ -1705,19 +1813,39 @@ fn submit_scene(
             .or_else(|| preview_size.and_then(|_| comp.submit_frame(&layers, target, None)))?;
         return Some((pending, Some(layers)));
     };
-    let (mut first, mut second, opacity) = match kind {
-        TransitionKind::FadeToBlack => {
-            let (shown, opacity) = if t < 0.5 { (from, 1.0 - ease(t * 2.0)) } else { (scene, ease(t * 2.0 - 1.0)) };
-            (shown.layers(comp, now_ms), None, opacity)
+    match active {
+        ActiveTransition::Stinger { from, overlay, switched } => {
+            let base = if switched { scene } else { from };
+            let mut layers = base.layers(comp, now_ms);
+            on_top_in_preview(comp, target, &mut layers);
+            if twitch_only {
+                comp.append_live_alert(&mut layers);
+            }
+            if let Some(frame) = overlay {
+                layers.push(comp.cover_layer(frame, 1.0));
+            }
+            let pending = comp
+                .submit_frame(&layers, target, preview_size)
+                .or_else(|| preview_size.and_then(|_| comp.submit_frame(&layers, target, None)))?;
+            Some((pending, Some(layers)))
         }
-        TransitionKind::Fade | TransitionKind::Cut => {
-            (from.layers(comp, now_ms), Some(scene.layers(comp, now_ms)), ease(t))
+        ActiveTransition::Blend { from, t, kind } => {
+            let (mut first, mut second, opacity) = match kind {
+                TransitionKind::FadeToBlack => {
+                    let (shown, opacity) =
+                        if t < 0.5 { (from, 1.0 - ease(t * 2.0)) } else { (scene, ease(t * 2.0 - 1.0)) };
+                    (shown.layers(comp, now_ms), None, opacity)
+                }
+                TransitionKind::Fade | TransitionKind::Cut | TransitionKind::Stinger => {
+                    (from.layers(comp, now_ms), Some(scene.layers(comp, now_ms)), ease(t))
+                }
+            };
+            on_top_in_preview(comp, target, second.as_mut().unwrap_or(&mut first));
+            let mut submit = |preview| comp.submit_transition(&first, second.as_deref(), opacity, target, preview);
+            let pending = submit(preview_size).or_else(|| preview_size.and_then(|_| submit(None)))?;
+            Some((pending, None))
         }
-    };
-    on_top_in_preview(comp, target, second.as_mut().unwrap_or(&mut first));
-    let mut submit = |preview| comp.submit_transition(&first, second.as_deref(), opacity, target, preview);
-    let pending = submit(preview_size).or_else(|| preview_size.and_then(|_| submit(None)))?;
-    Some((pending, None))
+    }
 }
 
 /// En el preview sin emisión, lo que sólo va a Twitch se pinta encima de todo,
@@ -1952,7 +2080,7 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
         comps.iter_mut().for_each(|comp| comp.set_clock(tick));
         if settings_changed || transition_ended || was_live != is_live || was_preview != preview_target {
             let mut keep = HashMap::new();
-            let sources = scene.sources.iter().chain(transition.iter().flat_map(|(from, _, _)| from.sources.iter()));
+            let sources = scene.sources.iter().chain(transition.iter().flat_map(|tr| tr.from_scene().sources.iter()));
             for source in sources {
                 let rasterized = matches!(source.kind, SourceKind::Image { .. } | SourceKind::Text { .. }
                     | SourceKind::Chat(_) | SourceKind::ChatFeed(_) | SourceKind::Countdown(_)
@@ -2027,11 +2155,18 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
                 }
                 let shown = scenes[i].as_mut().unwrap();
                 let inputs_changed = shown.changed(wall_ms);
-                let from = transition.as_ref().map(|(from, t, kind)| {
-                    if slots_changed || outgoing[i].as_ref().is_none_or(|s| s.size != size || !Arc::ptr_eq(&s.original, from)) {
-                        outgoing[i] = Some(RenderScene::resolve(from, canvas, size, &last_slots));
+                let from = transition.as_ref().map(|tr| {
+                    let from_scene = tr.from_scene();
+                    if slots_changed || outgoing[i].as_ref().is_none_or(|s| s.size != size || !Arc::ptr_eq(&s.original, from_scene)) {
+                        outgoing[i] = Some(RenderScene::resolve(from_scene, canvas, size, &last_slots));
                     }
-                    (outgoing[i].as_ref().unwrap(), *t, *kind)
+                    let out = outgoing[i].as_ref().unwrap();
+                    match tr {
+                        TransitionFrame::Blend { t, kind, .. } => ActiveTransition::Blend { from: out, t: *t, kind: *kind },
+                        TransitionFrame::Stinger { overlays, switched, .. } => {
+                            ActiveTransition::Stinger { from: out, overlay: overlays[i].clone(), switched: *switched }
+                        }
+                    }
                 });
                 // Una grabación o un destino nuevo puede requerir una copia
                 // limpia aunque la escena y sus píxeles sigan iguales.
@@ -2679,5 +2814,80 @@ fn live_keeps_captures_of_other_scenes_open() {
     }
     engine.inner.sync_captures();
     assert_eq!(open(), [CaptureKey::Window(2)]);
+    engine.shutdown();
+}
+
+#[cfg(test)]
+#[test]
+fn per_scene_and_stinger_transitions_work_in_engine() {
+    let mut cfg = Config::default();
+    cfg.audio.mic_enabled = false;
+    cfg.audio.system_enabled = false;
+    cfg.transition.kind = TransitionKind::Fade;
+    cfg.transition.duration_ms = 300;
+
+    let mut scene_cut = Scene::new("Corte");
+    scene_cut.transition = Some(crate::config::SceneTransition::Builtin { kind: TransitionKind::Cut, duration_ms: 0 });
+    let mut scene_custom = Scene::new("Lenta");
+    let custom_fade = CustomTransition::new_preset("Lenta", TransitionKind::FadeToBlack, 400);
+    let custom_id = custom_fade.id;
+    scene_custom.transition = Some(crate::config::SceneTransition::Custom(custom_id));
+    cfg.transitions.push(custom_fade);
+    cfg.scenes.push(scene_cut.clone());
+    cfg.scenes.push(scene_custom.clone());
+
+    let (engine, _preview) = Engine::new(&cfg);
+    // Global es Fade, pero `scene_cut` fuerza Cut (sin transición activa).
+    engine.set_scene(&scene_cut);
+    assert!(!engine.in_transition(), "el override Cut por escena es instantáneo");
+
+    // Global cambia a Cut, pero `scene_custom` fuerza la transición custom FadeToBlack.
+    engine.set_transition(TransitionSettings { kind: TransitionKind::Cut, ..Default::default() });
+    engine.set_scene(&scene_custom);
+    assert!(engine.in_transition(), "el override personalizado de la escena se aplica sobre el corte global");
+
+    // Stinger con archivo inexistente hace corte limpio sin colgarse.
+    let missing_stinger = CustomTransition::new_stinger("Rota", "/tmp/no_existe_stinger_12345.webm", 200);
+    engine.set_transition(missing_stinger.to_settings());
+    engine.set_scene(&cfg.scenes[0]);
+    assert!(!engine.in_transition(), "un stinger sin archivo cae limpiamente a corte");
+
+    // Si hay ffmpeg disponible, comprueba un Stinger WebM real end-to-end en el motor.
+    let dir = tempfile::tempdir().unwrap();
+    let webm = dir.path().join("engine_stinger.webm");
+    let created = std::process::Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=blue@0.5:s=64x64:d=0.35,format=yuva420p",
+            "-c:v",
+            "libvpx-vp9",
+            "-pix_fmt",
+            "yuva420p",
+            "-auto-alt-ref",
+            "0",
+            webm.to_str().unwrap(),
+        ])
+        .status()
+        .is_ok_and(|s| s.success());
+    if created {
+        let stinger = CustomTransition::new_stinger("Real", webm.to_str().unwrap(), 150);
+        let sid = stinger.id;
+        let mut scene_stinger = Scene::new("Con Stinger");
+        scene_stinger.transition = Some(crate::config::SceneTransition::Custom(sid));
+        engine.set_custom_transitions(vec![stinger]);
+        engine.set_scene(&scene_stinger);
+        assert!(engine.in_transition(), "el stinger real arranca la transición");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while engine.in_transition() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!engine.in_transition(), "el stinger real termina limpiamente al acabar el vídeo");
+    }
+
     engine.shutdown();
 }

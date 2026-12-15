@@ -4,12 +4,14 @@
 
 use super::audio::{AudioInput, BLOCK_FRAMES, SAMPLE_RATE};
 use super::capture::FrameSlot;
+use super::sys::PixelBuffer;
 use objc2::rc::autoreleasepool;
 use objc2_core_media::CMSampleBuffer;
+use parking_lot::Mutex;
 use platform::av::{Asset, Reader};
 use platform::cm::{SampleBufferExt, seconds};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// Margen de decodificación. Ambas pistas conservan su hora de presentación.
@@ -354,4 +356,183 @@ fn run_pass(
         log::warn!("Error leyendo el vídeo: {error}");
     }
     PassEnd::Finished { produced }
+}
+
+// ---------- Stinger (transición de vídeo con canal alfa y audio opcional) ----------
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct VideoProbe {
+    pub width: u32,
+    pub height: u32,
+    pub fps: f64,
+    pub duration_ms: Option<u32>,
+    pub codec: String,
+    pub has_audio: bool,
+    pub has_alpha: bool,
+    pub suggested_cut_ms: Option<u32>,
+}
+
+pub fn probe_video(path: &str) -> Option<VideoProbe> {
+    if path.trim().is_empty() || !std::path::Path::new(path).is_file() {
+        return None;
+    }
+    autoreleasepool(|_| {
+        let asset = Asset::open(path);
+        let (size, turn) = asset.video_geometry()?;
+        let rotated = turn.b.abs() > 0.5 && turn.c.abs() > 0.5;
+        let (w, h) = if rotated { (size.height, size.width) } else { (size.width, size.height) };
+        if !(w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0) {
+            return None;
+        }
+        let secs = asset.duration_secs();
+        let duration_ms = (secs.is_finite() && secs > 0.0 && secs <= 600.0).then_some((secs * 1000.0).round() as u32);
+        Some(VideoProbe {
+            width: w.round() as u32,
+            height: h.round() as u32,
+            fps: 30.0,
+            duration_ms,
+            codec: String::new(),
+            has_audio: asset.has_audio(),
+            has_alpha: true,
+            suggested_cut_ms: duration_ms.map(|d| (d / 2).max(50)),
+        })
+    })
+}
+
+struct StingerShared {
+    frame: Mutex<Option<PixelBuffer>>,
+    position_ms: AtomicU64,
+    finished: AtomicBool,
+    cancelled: AtomicBool,
+    audio: Arc<AudioInput>,
+}
+
+pub struct StingerPlayer {
+    shared: Arc<StingerShared>,
+}
+
+impl StingerPlayer {
+    pub fn start(path: &str, audio: Arc<AudioInput>, muted: bool, volume: f32) -> Self {
+        audio.set_muted(muted);
+        audio.set_volume(volume.clamp(0.0, 1.0));
+        let shared = Arc::new(StingerShared {
+            frame: Mutex::new(None),
+            position_ms: AtomicU64::new(0),
+            finished: AtomicBool::new(false),
+            cancelled: AtomicBool::new(false),
+            audio,
+        });
+        let path = path.to_string();
+        let state = shared.clone();
+        let spawned = std::thread::Builder::new().name("midulive-stinger".into()).spawn(move || {
+            platform::process::set_thread_qos(platform::process::ThreadQos::UserInteractive);
+            run_stinger_macos(&path, muted, &state);
+            state.finished.store(true, Ordering::Release);
+        });
+        if let Err(e) = spawned {
+            log::warn!("No se pudo arrancar el hilo de stinger: {e}");
+            shared.finished.store(true, Ordering::Release);
+        }
+        Self { shared }
+    }
+
+    pub fn snapshot(&self) -> (Option<PixelBuffer>, u64) {
+        let frame = self.shared.frame.lock().clone();
+        let pos = self.shared.position_ms.load(Ordering::Acquire);
+        (frame, pos)
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.shared.finished.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for StingerPlayer {
+    fn drop(&mut self) {
+        self.shared.cancelled.store(true, Ordering::Release);
+        self.shared.finished.store(true, Ordering::Release);
+        self.shared.audio.clear();
+    }
+}
+
+fn run_stinger_macos(path: &str, muted: bool, shared: &Arc<StingerShared>) {
+    if path.trim().is_empty() || !std::path::Path::new(path).is_file() {
+        log::warn!("Stinger no encontrado: {path}");
+        return;
+    }
+    autoreleasepool(|_| {
+        let asset = Asset::open(path);
+        let Ok(pass) = asset.reader_bgra(Duration::ZERO, true, SAMPLE_RATE, CHANNELS as u32) else {
+            log::warn!("No se pudo abrir el stinger {path}");
+            return;
+        };
+        let duration_secs = asset.duration_secs();
+        let total = if duration_secs.is_finite() && duration_secs > 0.0 && duration_secs < MAX_DURATION_SECS {
+            Some(Duration::from_secs_f64(duration_secs))
+        } else {
+            None
+        };
+        let mut next_frame = pass.next_video();
+        let mut audio_done = muted || !asset.has_audio();
+        let mut audio = Vec::<f32>::new();
+        let mut audio_pos = 0usize;
+        let mut audio_at = Duration::ZERO;
+        let frame_secs = 1.0 / f64::from(SAMPLE_RATE);
+        let origin = Instant::now();
+
+        while !shared.cancelled.load(Ordering::Acquire) {
+            let elapsed = origin.elapsed();
+            if !audio_done {
+                let horizon = elapsed + AUDIO_LEAD;
+                while audio_at < horizon {
+                    if audio_pos >= audio.len() {
+                        match pass.next_audio() {
+                            Some(sample) => {
+                                audio_at = pts(&sample);
+                                pcm_into(&sample, &mut audio);
+                                audio_pos = 0;
+                                continue;
+                            }
+                            None => {
+                                audio_done = true;
+                                break;
+                            }
+                        }
+                    }
+                    let frames_due = ((horizon - audio_at).as_secs_f64() / frame_secs).ceil() as usize;
+                    let take = (frames_due * CHANNELS).min(audio.len() - audio_pos) & !1;
+                    if take == 0 {
+                        break;
+                    }
+                    shared.audio.push_interleaved(&audio[audio_pos..audio_pos + take], CHANNELS, origin.checked_add(audio_at));
+                    audio_pos += take;
+                    audio_at = audio_at.saturating_add(Duration::from_secs_f64((take / CHANNELS) as f64 * frame_secs));
+                }
+            }
+
+            while let Some(sample) = next_frame.take() {
+                let time = pts(&sample);
+                if time > origin.elapsed() + Duration::from_millis(8) {
+                    next_frame = Some(sample);
+                    break;
+                }
+                next_frame = pass.next_video();
+                if let Some(image) = sample.image() {
+                    *shared.frame.lock() = Some(image);
+                    shared.position_ms.store(time.as_millis() as u64, Ordering::Release);
+                }
+            }
+
+            if next_frame.is_none() && audio_done {
+                if let Some(dur) = total {
+                    while !shared.cancelled.load(Ordering::Acquire) && origin.elapsed() < dur {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(4));
+        }
+        let _ = pass.finish();
+    });
 }

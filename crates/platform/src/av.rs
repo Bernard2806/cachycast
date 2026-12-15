@@ -72,6 +72,23 @@ impl Asset {
     /// `with_video` y con el audio en PCM float32 intercalado a `audio_rate`
     /// con `channels` canales. El error explica por qué no se pudo abrir.
     pub fn reader(&self, start: Duration, with_video: bool, audio_rate: u32, channels: u32) -> Result<Reader, String> {
+        self.reader_with_alpha(start, with_video, audio_rate, channels, false)
+    }
+
+    /// Igual que [`Self::reader`], pero decodifica la imagen en BGRA de 32 bits
+    /// para conservar el canal alfa (transiciones Stinger ProRes 4444 / HEVC alfa).
+    pub fn reader_bgra(&self, start: Duration, with_video: bool, audio_rate: u32, channels: u32) -> Result<Reader, String> {
+        self.reader_with_alpha(start, with_video, audio_rate, channels, true)
+    }
+
+    fn reader_with_alpha(
+        &self,
+        start: Duration,
+        with_video: bool,
+        audio_rate: u32,
+        channels: u32,
+        force_bgra: bool,
+    ) -> Result<Reader, String> {
         if !(8_000..=384_000).contains(&audio_rate) || !(1..=32).contains(&channels) {
             return Err("Formato PCM fuera de rango".into());
         }
@@ -128,10 +145,15 @@ impl Asset {
                         output.setAlwaysCopiesSampleData(false);
                         Retained::into_super(output)
                     } else {
-                        // NV12 directo del decodificador: el compositor lo lee sin conversiones.
+                        let format = if force_bgra {
+                            kCVPixelFormatType_32BGRA
+                        } else {
+                            // NV12 directo del decodificador: el compositor lo lee sin conversiones.
+                            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+                        };
                         let output = AVAssetReaderTrackOutput::assetReaderTrackOutputWithTrack_outputSettings(
                             &track,
-                            Some(&settings(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)),
+                            Some(&settings(format)),
                         );
                         output.setAlwaysCopiesSampleData(false);
                         Retained::into_super(output)

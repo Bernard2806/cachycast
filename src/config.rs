@@ -472,43 +472,209 @@ pub enum TransitionKind {
     Fade,
     /// La escena saliente se funde a negro y la entrante aparece desde negro.
     FadeToBlack,
+    /// Vídeo personalizado (Stinger) con transparencia sobre el cambio de escena.
+    Stinger,
 }
 
 impl TransitionKind {
+    /// Transiciones integradas que no necesitan un archivo externo.
     pub const ALL: [TransitionKind; 3] = [TransitionKind::Cut, TransitionKind::Fade, TransitionKind::FadeToBlack];
+    /// Todos los tipos admitidos en transiciones personalizadas.
+    pub const CUSTOM_KINDS: [TransitionKind; 4] =
+        [TransitionKind::Stinger, TransitionKind::Fade, TransitionKind::FadeToBlack, TransitionKind::Cut];
 
     pub fn label(self) -> &'static str {
         match self {
             TransitionKind::Cut => tr("Corte", "Cut"),
             TransitionKind::Fade => tr("Fundido", "Fade"),
             TransitionKind::FadeToBlack => tr("Fundido a negro", "Fade to black"),
+            TransitionKind::Stinger => tr("Stinger (vídeo)", "Stinger (video)"),
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+/// Configuración de una transición Stinger (vídeo con transparencia sobre el cambio de escena).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StingerConfig {
+    /// Ruta al archivo de vídeo horizontal / principal (WebM VP8/VP9 con alfa, MOV ProRes 4444, MP4…).
+    pub path: String,
+    /// Ruta opcional al vídeo vertical (9:16, p. ej. para TikTok/Shorts). Si está vacío se reutiliza `path`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub vertical_path: String,
+    /// Milisegundos desde el inicio del vídeo en que cambia de escena saliente a entrante.
+    pub transition_point_ms: u32,
+    /// Silenciar la pista de audio del vídeo de transición.
+    pub muted: bool,
+    /// Volumen del audio del stinger (0.0 ..= 1.0).
+    pub volume: f32,
+}
+
+impl Default for StingerConfig {
+    fn default() -> Self {
+        Self { path: String::new(), vertical_path: String::new(), transition_point_ms: 500, muted: false, volume: 1.0 }
+    }
+}
+
+impl StingerConfig {
+    pub fn clamped_volume(&self) -> f32 {
+        self.volume.clamp(0.0, 1.0)
+    }
+
+    pub fn file_name(&self) -> Option<&str> {
+        let p = self.path.trim();
+        if p.is_empty() {
+            return None;
+        }
+        std::path::Path::new(p).file_name().and_then(|s| s.to_str())
+    }
+
+    pub fn vertical_path_opt(&self) -> Option<&str> {
+        let p = self.vertical_path.trim();
+        (!p.is_empty()).then_some(p)
+    }
+}
+
+fn default_transition_duration() -> u32 {
+    300
+}
+
+/// Una transición personalizada guardada en la lista del usuario (estilo OBS).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CustomTransition {
+    pub id: u64,
+    pub name: String,
+    pub kind: TransitionKind,
+    /// Duración en ms (para Fundido / Fundido a negro; ignorada en Corte y Stinger).
+    #[serde(default = "default_transition_duration")]
+    pub duration_ms: u32,
+    /// Configuración del vídeo cuando `kind == TransitionKind::Stinger`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stinger: Option<StingerConfig>,
+}
+
+impl CustomTransition {
+    pub fn new_stinger(name: impl Into<String>, path: impl Into<String>, transition_point_ms: u32) -> Self {
+        Self {
+            id: new_id(),
+            name: name.into(),
+            kind: TransitionKind::Stinger,
+            duration_ms: 300,
+            stinger: Some(StingerConfig { path: path.into(), transition_point_ms, ..StingerConfig::default() }),
+        }
+    }
+
+    pub fn new_preset(name: impl Into<String>, kind: TransitionKind, duration_ms: u32) -> Self {
+        let stinger = (kind == TransitionKind::Stinger).then(StingerConfig::default);
+        Self { id: new_id(), name: name.into(), kind, duration_ms: duration_ms.clamp(50, 5000), stinger }
+    }
+
+    /// Convierte esta entrada en un [`TransitionSettings`] autocontenido para el motor.
+    pub fn to_settings(&self) -> TransitionSettings {
+        TransitionSettings {
+            kind: self.kind,
+            duration_ms: self.duration_ms.clamp(50, 5000),
+            custom_id: Some(self.id),
+            stinger: if self.kind == TransitionKind::Stinger {
+                Some(self.stinger.clone().unwrap_or_default())
+            } else {
+                None
+            },
+        }
+    }
+
+    /// Resumen corto para listas y menús.
+    pub fn detail(&self) -> String {
+        match self.kind {
+            TransitionKind::Cut => self.kind.label().to_string(),
+            TransitionKind::Fade | TransitionKind::FadeToBlack => {
+                format!("{} · {} ms", self.kind.label(), self.duration_ms)
+            }
+            TransitionKind::Stinger => {
+                let stinger = self.stinger.as_ref();
+                let point = stinger.map_or(500, |s| s.transition_point_ms);
+                match stinger.and_then(StingerConfig::file_name) {
+                    Some(file) => format!("Stinger · {file} · {point} ms"),
+                    None => trf!("Stinger · sin archivo ({point} ms)", "Stinger · no file ({point} ms)"),
+                }
+            }
+        }
+    }
+}
+
+/// Transición específica asignada a una escena (sobrescribe la global al entrar en ella).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SceneTransition {
+    Builtin { kind: TransitionKind, duration_ms: u32 },
+    Custom(u64),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TransitionSettings {
     pub kind: TransitionKind,
     pub duration_ms: u32,
+    /// Id de la transición personalizada activa en `Config::transitions`, si procede.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_id: Option<u64>,
+    /// Parámetros del vídeo si `kind == TransitionKind::Stinger`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stinger: Option<StingerConfig>,
 }
 
 impl Default for TransitionSettings {
     fn default() -> Self {
-        Self { kind: TransitionKind::Fade, duration_ms: 300 }
+        Self { kind: TransitionKind::Fade, duration_ms: 300, custom_id: None, stinger: None }
     }
 }
 
 pub const TRANSITION_DURATIONS: [u32; 6] = [150, 300, 500, 750, 1000, 1500];
 
 impl TransitionSettings {
-    /// Duración efectiva (cero para el corte).
+    /// Duración efectiva (cero para el corte; para Stinger la duración la marca el vídeo).
     pub fn duration(&self) -> std::time::Duration {
         match self.kind {
-            TransitionKind::Cut => std::time::Duration::ZERO,
+            TransitionKind::Cut | TransitionKind::Stinger => std::time::Duration::ZERO,
             _ => std::time::Duration::from_millis(self.duration_ms.clamp(50, 5000) as u64),
         }
     }
+
+    pub fn active_stinger(&self) -> Option<&StingerConfig> {
+        (self.kind == TransitionKind::Stinger).then_some(self.stinger.as_ref()?).filter(|s| !s.path.trim().is_empty())
+    }
+}
+
+/// Resuelve la transición efectiva al cambiar hacia `scene`: usa su override si existe
+/// y es válido, o `global` (actualizando la definición custom si `global.custom_id` existe).
+pub fn resolve_scene_transition(
+    scene: &Scene,
+    global: &TransitionSettings,
+    custom: &[CustomTransition],
+) -> TransitionSettings {
+    if let Some(override_t) = &scene.transition {
+        match override_t {
+            SceneTransition::Builtin { kind, duration_ms } => {
+                return TransitionSettings {
+                    kind: *kind,
+                    duration_ms: (*duration_ms).clamp(50, 5000),
+                    custom_id: None,
+                    stinger: None,
+                };
+            }
+            SceneTransition::Custom(id) => {
+                if let Some(found) = custom.iter().find(|t| t.id == *id) {
+                    return found.to_settings();
+                }
+            }
+        }
+    }
+    if let Some(id) = global.custom_id
+        && let Some(found) = custom.iter().find(|t| t.id == id)
+    {
+        return found.to_settings();
+    }
+    global.clone()
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1616,11 +1782,14 @@ pub struct Scene {
     pub name: String,
     /// Orden de pintado: el primero queda al fondo.
     pub sources: Vec<Source>,
+    /// Transición específica al cambiar a esta escena (`None` = transición global).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transition: Option<SceneTransition>,
 }
 
 impl Scene {
     pub fn new(name: impl Into<String>) -> Self {
-        Self { id: new_id(), name: name.into(), sources: Vec::new() }
+        Self { id: new_id(), name: name.into(), sources: Vec::new(), transition: None }
     }
 
     /// Pone la fuente `id` en el sitio de `onto`: delante de ella si venía de
@@ -1644,6 +1813,7 @@ impl Scene {
                 id: self.id,
                 name: self.name.clone(),
                 sources: self.sources.iter().map(|s| s.view(canvas)).collect(),
+                transition: self.transition.clone(),
             },
         }
     }
@@ -1656,6 +1826,9 @@ pub struct Config {
     /// Lienzo vertical simultáneo (TikTok, Instagram, Shorts).
     pub vertical: VerticalSettings,
     pub transition: TransitionSettings,
+    /// Lista de transiciones personalizadas (Stingers y presets propios, estilo OBS).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub transitions: Vec<CustomTransition>,
     pub output: OutputSettings,
     pub audio: AudioSettings,
     pub destinations: Vec<Destination>,
@@ -1812,6 +1985,7 @@ impl Default for Config {
             video: VideoSettings::default(),
             vertical: VerticalSettings::default(),
             transition: TransitionSettings::default(),
+            transitions: Vec::new(),
             output: OutputSettings::default(),
             audio: AudioSettings::default(),
             destinations: Platform::ALL
@@ -2110,6 +2284,87 @@ impl Config {
         let id = self.active_scene;
         let idx = self.scenes.iter().position(|s| s.id == id).unwrap_or(0);
         &mut self.scenes[idx]
+    }
+
+    pub fn custom_transition(&self, id: u64) -> Option<&CustomTransition> {
+        self.transitions.iter().find(|t| t.id == id)
+    }
+
+    /// Resuelve la transición efectiva al entrar en `scene`: su override si tiene
+    /// uno válido, o la transición global en caso contrario.
+    #[cfg(test)]
+    pub fn resolve_transition_for(&self, scene: &Scene) -> TransitionSettings {
+        resolve_scene_transition(scene, &self.transition, &self.transitions)
+    }
+
+    /// Etiqueta corta de la transición global activa (para el botón de Controles).
+    pub fn active_transition_label(&self) -> String {
+        if let Some(id) = self.transition.custom_id
+            && let Some(custom) = self.custom_transition(id)
+        {
+            return match custom.kind {
+                TransitionKind::Cut | TransitionKind::Stinger => custom.name.clone(),
+                TransitionKind::Fade | TransitionKind::FadeToBlack => {
+                    format!("{} · {} ms", custom.name, custom.duration_ms)
+                }
+            };
+        }
+        match self.transition.kind {
+            TransitionKind::Cut => self.transition.kind.label().to_string(),
+            TransitionKind::Stinger => self
+                .transition
+                .stinger
+                .as_ref()
+                .and_then(StingerConfig::file_name)
+                .map_or_else(|| self.transition.kind.label().to_string(), |f| format!("Stinger · {f}")),
+            kind => format!("{} · {} ms", kind.label(), self.transition.duration_ms),
+        }
+    }
+
+    /// Etiqueta del override de transición de una escena (`None` si usa la global).
+    pub fn scene_transition_label(&self, scene: &Scene) -> Option<String> {
+        match scene.transition.as_ref()? {
+            SceneTransition::Builtin { kind: TransitionKind::Cut, .. } => Some(TransitionKind::Cut.label().to_string()),
+            SceneTransition::Builtin { kind, duration_ms } => Some(format!("{} · {duration_ms} ms", kind.label())),
+            SceneTransition::Custom(id) => self.custom_transition(*id).map(|t| t.name.clone()),
+        }
+    }
+
+    /// Selecciona una transición personalizada de `self.transitions` como transición global activa.
+    pub fn select_custom_transition(&mut self, id: u64) -> bool {
+        let Some(custom) = self.custom_transition(id).cloned() else { return false };
+        self.transition = custom.to_settings();
+        true
+    }
+
+    /// Inserta o actualiza una transición personalizada y sincroniza la transición activa si coincide.
+    pub fn upsert_custom_transition(&mut self, custom: CustomTransition) {
+        if let Some(existing) = self.transitions.iter_mut().find(|t| t.id == custom.id) {
+            *existing = custom.clone();
+        } else {
+            self.transitions.push(custom.clone());
+        }
+        if self.transition.custom_id == Some(custom.id) {
+            self.transition = custom.to_settings();
+        }
+    }
+
+    /// Elimina una transición personalizada, limpiando cualquier escena o selección activa que la usara.
+    pub fn delete_custom_transition(&mut self, id: u64) -> bool {
+        let before = self.transitions.len();
+        self.transitions.retain(|t| t.id != id);
+        if self.transitions.len() == before {
+            return false;
+        }
+        if self.transition.custom_id == Some(id) {
+            self.transition = TransitionSettings::default();
+        }
+        for scene in &mut self.scenes {
+            if scene.transition == Some(SceneTransition::Custom(id)) {
+                scene.transition = None;
+            }
+        }
+        true
     }
 
     /// Tamaño de un lienzo.
@@ -2753,6 +3008,64 @@ mod canvas_tests {
         assert_eq!(t.duration(), std::time::Duration::from_millis(300));
         t.kind = TransitionKind::Cut;
         assert!(t.duration().is_zero());
+        t.kind = TransitionKind::Stinger;
+        assert!(t.duration().is_zero());
+    }
+
+    #[test]
+    fn custom_and_per_scene_transitions_roundtrip_and_resolve() {
+        let mut cfg = Config::default();
+        let mut second = Scene::new("Juego");
+        let mut stinger = CustomTransition::new_stinger("Mi Stinger", "/tmp/stinger.webm", 450);
+        stinger.stinger.as_mut().unwrap().vertical_path = "/tmp/stinger-vertical.webm".into();
+        let stinger_id = stinger.id;
+        let fast = CustomTransition::new_preset("Fundido rápido", TransitionKind::FadeToBlack, 180);
+        let fast_id = fast.id;
+
+        cfg.upsert_custom_transition(stinger.clone());
+        cfg.upsert_custom_transition(fast);
+        assert!(cfg.select_custom_transition(stinger_id));
+        assert_eq!(cfg.transition.kind, TransitionKind::Stinger);
+        assert_eq!(cfg.transition.custom_id, Some(stinger_id));
+        assert_eq!(cfg.transition.active_stinger().map(|s| s.transition_point_ms), Some(450));
+        assert_eq!(cfg.active_transition_label(), "Mi Stinger");
+
+        // Escena sin override hereda la transición global (Stinger).
+        assert_eq!(cfg.resolve_transition_for(&second).custom_id, Some(stinger_id));
+
+        // Escena con override de preset personalizado sobrescribe la global.
+        second.transition = Some(SceneTransition::Custom(fast_id));
+        let resolved = cfg.resolve_transition_for(&second);
+        assert_eq!(resolved.kind, TransitionKind::FadeToBlack);
+        assert_eq!(resolved.duration_ms, 180);
+        assert_eq!(cfg.scene_transition_label(&second).as_deref(), Some("Fundido rápido"));
+
+        // Escena con override Cut integrado.
+        second.transition = Some(SceneTransition::Builtin { kind: TransitionKind::Cut, duration_ms: 0 });
+        assert_eq!(cfg.resolve_transition_for(&second).kind, TransitionKind::Cut);
+
+        // Serialización y deserialización conservan todo.
+        second.transition = Some(SceneTransition::Custom(stinger_id));
+        cfg.scenes.push(second);
+        let json = serde_json::to_string(&cfg).unwrap();
+        let loaded: Config = serde_json::from_str(&json).unwrap();
+        assert_eq!(loaded.transitions.len(), 2);
+        assert_eq!(
+            loaded.custom_transition(stinger_id).and_then(|t| t.stinger.as_ref()).and_then(StingerConfig::vertical_path_opt),
+            Some("/tmp/stinger-vertical.webm")
+        );
+        assert_eq!(loaded.scenes[1].transition, Some(SceneTransition::Custom(stinger_id)));
+
+        // Editar la transición activa actualiza `cfg.transition` al vuelo.
+        let mut edited = stinger;
+        edited.stinger.as_mut().unwrap().transition_point_ms = 700;
+        cfg.upsert_custom_transition(edited);
+        assert_eq!(cfg.transition.active_stinger().map(|s| s.transition_point_ms), Some(700));
+
+        // Eliminar la transición personalizada limpia tanto la activa como las escenas que la usaban.
+        assert!(cfg.delete_custom_transition(stinger_id));
+        assert_eq!(cfg.transition, TransitionSettings::default());
+        assert_eq!(cfg.scenes[1].transition, None);
     }
 }
 

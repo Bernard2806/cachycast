@@ -217,7 +217,7 @@ pub fn run(args: &[String]) -> i32 {
         if config.vertical.enabled && args.iter().any(|a| a == "--preview-vertical") { crate::config::Canvas::Vertical } else { crate::config::Canvas::Main };
 
     let (engine, _preview_rx) = Engine::new(&config);
-    engine.set_transition(config.transition);
+    engine.set_transition(config.transition.clone());
     engine.set_preview_canvases(&[preview_canvas]);
     let size = config.canvas_size(preview_canvas);
     engine.set_preview_size(preview_canvas, size.0, size.1);

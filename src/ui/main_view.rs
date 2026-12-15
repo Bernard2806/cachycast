@@ -21,8 +21,8 @@ use super::{
 };
 use super::{Scene1, Scene2, Scene3, Scene4, Scene5, Scene6, Scene7, Scene8, Scene9};
 use crate::config::{
-    Canvas, Config, Countdown, CountdownState, CountdownStyle, Crop, Destination, MouseAction, MouseBinding, Platform,
-    Rect, Scene, Source,
+    Canvas, Config, Countdown, CountdownState, CountdownStyle, Crop, CustomTransition, Destination, MouseAction,
+    MouseBinding, Platform, Rect, Scene, SceneTransition, Source,
     FRAME_RATES, SourceKind, TRANSITION_DURATIONS, TransitionKind, now_ms,
 };
 use crate::engine::compositor;
@@ -606,13 +606,57 @@ impl MainView {
     pub fn set_transition(&mut self, kind: Option<TransitionKind>, duration_ms: Option<u32>, cx: &mut Context<Self>) {
         if let Some(kind) = kind {
             self.config.transition.kind = kind;
+            if kind != TransitionKind::Stinger {
+                self.config.transition.custom_id = None;
+                self.config.transition.stinger = None;
+            }
         }
         if let Some(ms) = duration_ms {
             self.config.transition.duration_ms = ms;
+            if let Some(id) = self.config.transition.custom_id
+                && let Some(custom) = self.config.transitions.iter_mut().find(|t| t.id == id)
+                && custom.kind != TransitionKind::Stinger
+            {
+                custom.duration_ms = ms;
+                self.engine.set_custom_transitions(self.config.transitions.clone());
+            }
         }
-        self.engine.set_transition(self.config.transition);
+        self.engine.set_transition(self.config.transition.clone());
         self.dirty = true;
         cx.notify();
+    }
+
+    pub fn select_custom_transition(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.config.select_custom_transition(id) {
+            self.engine.set_transition(self.config.transition.clone());
+            self.dirty = true;
+            cx.notify();
+        }
+    }
+
+    pub fn upsert_custom_transition(&mut self, custom: CustomTransition, cx: &mut Context<Self>) {
+        self.config.upsert_custom_transition(custom);
+        self.engine.set_custom_transitions(self.config.transitions.clone());
+        self.engine.set_transition(self.config.transition.clone());
+        self.dirty = true;
+        cx.notify();
+    }
+
+    pub fn delete_custom_transition(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.config.delete_custom_transition(id) {
+            self.engine.set_custom_transitions(self.config.transitions.clone());
+            self.engine.set_transition(self.config.transition.clone());
+            self.dirty = true;
+            cx.notify();
+        }
+    }
+
+    pub fn set_scene_transition(&mut self, scene_id: u64, transition: Option<SceneTransition>, cx: &mut Context<Self>) {
+        if let Some(scene) = self.config.scenes.iter_mut().find(|s| s.id == scene_id) {
+            scene.transition = transition;
+            self.dirty = true;
+            cx.notify();
+        }
     }
 
     pub fn set_viewers(&mut self, platform: Platform, count: Option<u64>, cx: &mut Context<Self>) {
@@ -3129,7 +3173,19 @@ fn menu_item(
     })
 }
 
-fn scene_menu(menu: PopupMenu, main: &WeakEntity<MainView>, id: u64, can_paste: bool, can_delete: bool) -> PopupMenu {
+fn scene_menu(
+    menu: PopupMenu,
+    main: &WeakEntity<MainView>,
+    id: u64,
+    current_transition: Option<SceneTransition>,
+    custom_transitions: Vec<CustomTransition>,
+    default_duration_ms: u32,
+    can_paste: bool,
+    can_delete: bool,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let weak_sub = main.clone();
     menu.item(menu_item(main, tr("Copiar escena", "Copy scene"), move |m, window, cx| m.copy_scene(id, window, cx)).action(Box::new(CopyItem)))
         .item(
             menu_item(main, tr("Pegar", "Paste"), move |m, _, cx| {
@@ -3143,6 +3199,64 @@ fn scene_menu(menu: PopupMenu, main: &WeakEntity<MainView>, id: u64, can_paste: 
             m.focus_scene(id, cx);
             m.duplicate_scene(cx);
         }))
+        .separator()
+        .submenu(tr("Transición", "Transition"), window, cx, move |mut sub, _, _| {
+            let weak = weak_sub.clone();
+            sub = sub.item(
+                PopupMenuItem::new(tr("Global (predeterminada)", "Global (default)"))
+                    .checked(current_transition.is_none())
+                    .on_click(move |_, _, cx| {
+                        weak.update(cx, |m, cx| m.set_scene_transition(id, None, cx)).ok();
+                    }),
+            );
+            sub = sub.separator();
+            for kind in TransitionKind::ALL {
+                let weak = weak_sub.clone();
+                let dur = if kind == TransitionKind::Cut { 0 } else { default_duration_ms };
+                let checked = matches!(current_transition, Some(SceneTransition::Builtin { kind: k, .. }) if k == kind);
+                let label = if kind == TransitionKind::Cut {
+                    kind.label().to_string()
+                } else {
+                    format!("{} ({dur} ms)", kind.label())
+                };
+                sub = sub.item(PopupMenuItem::new(label).checked(checked).on_click(move |_, _, cx| {
+                    weak.update(cx, |m, cx| {
+                        m.set_scene_transition(id, Some(SceneTransition::Builtin { kind, duration_ms: dur }), cx)
+                    })
+                    .ok();
+                }));
+            }
+            if !custom_transitions.is_empty() {
+                sub = sub.separator().label(tr("Personalizadas", "Custom"));
+                for custom in &custom_transitions {
+                    let weak = weak_sub.clone();
+                    let tid = custom.id;
+                    let checked = current_transition == Some(SceneTransition::Custom(tid));
+                    let icon = if custom.kind == TransitionKind::Stinger {
+                        AppIcon::Film.icon()
+                    } else {
+                        AppIcon::Blend.icon()
+                    };
+                    sub = sub.item(
+                        PopupMenuItem::new(custom.name.clone())
+                            .icon(icon.mr_1())
+                            .checked(checked)
+                            .on_click(move |_, _, cx| {
+                                weak.update(cx, |m, cx| m.set_scene_transition(id, Some(SceneTransition::Custom(tid)), cx))
+                                    .ok();
+                            }),
+                    );
+                }
+            }
+            let weak = weak_sub.clone();
+            sub.separator().item(
+                PopupMenuItem::new(tr("Gestionar transiciones…", "Manage transitions…"))
+                    .icon(Icon::new(IconName::Settings).mr_1())
+                    .on_click(move |_, window, cx| {
+                        weak.update(cx, |m, cx| dialogs::manage_transitions(m, window, cx)).ok();
+                    }),
+            )
+        })
         .separator()
         .item(menu_item(main, tr("Renombrar…", "Rename…"), move |m, window, cx| {
             m.focus_scene(id, cx);
@@ -3319,9 +3433,14 @@ impl Dock {
             );
         let can_paste = m.has_clip();
         let can_delete = m.config.scenes.len() > 1;
+        let custom_transitions = m.config.transitions.clone();
+        let default_duration_ms = m.config.transition.duration_ms;
         let rows = m.config.scenes.iter().enumerate().map(|(ix, scene)| {
             let active = scene.id == m.config.active_scene;
             let id = scene.id;
+            let scene_transition = scene.transition.clone();
+            let transition_badge = m.config.scene_transition_label(scene);
+            let custom_for_menu = custom_transitions.clone();
             h_flex()
                 .id(("scene", ix))
                 .h(px(30.))
@@ -3340,12 +3459,35 @@ impl Dock {
                         .bg(if active { palette::accent() } else { theme.border }),
                 )
                 .child(div().flex_1().min_w_0().truncate().text_sm().child(scene.name.clone()))
+                .when_some(transition_badge, |el, label| {
+                    let tip = trf!("Transición de esta escena: {label}", "Transition for this scene: {label}");
+                    el.child(
+                        div()
+                            .id(("scene-tr", ix))
+                            .text_color(theme.muted_foreground)
+                            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                            .child(AppIcon::Blend.icon().xsmall()),
+                    )
+                })
                 .when(self.scene_hints && ix < 9, |el| {
                     el.child(div().text_xs().text_color(theme.muted_foreground).child(format!("⌘{}", ix + 1)))
                 })
                 .context_menu({
                     let weak = main.downgrade();
-                    move |menu, _, _| scene_menu(menu, &weak, id, can_paste, can_delete)
+                    move |menu, window, cx| {
+                        scene_menu(
+                            menu,
+                            &weak,
+                            id,
+                            scene_transition.clone(),
+                            custom_for_menu.clone(),
+                            default_duration_ms,
+                            can_paste,
+                            can_delete,
+                            window,
+                            cx,
+                        )
+                    }
                 })
         });
         let list = v_flex().size_full().p_1().gap_0p5().overflow_y_scrollbar().children(rows);
@@ -3968,17 +4110,19 @@ impl Dock {
             m.config.output.video_bitrate_kbps,
             m.config.output.audio_bitrate_kbps
         );
-        let transition = m.config.transition;
-        let transition_label = match transition.kind {
-            TransitionKind::Cut => transition.kind.label().to_string(),
-            kind => format!("{} · {} ms", kind.label(), transition.duration_ms),
-        };
+        let transition = m.config.transition.clone();
+        let custom_transitions = m.config.transitions.clone();
+        let transition_label = m.config.active_transition_label();
         let weak = main.downgrade();
         let transition_menu = Button::new("transition")
             .ghost()
             .small()
             .w_full()
-            .icon(AppIcon::Blend.icon())
+            .icon(if transition.kind == TransitionKind::Stinger {
+                AppIcon::Film.icon()
+            } else {
+                AppIcon::Blend.icon()
+            })
             .label(transition_label)
             .dropdown_caret(true)
             .tooltip(tr("Transición al cambiar de escena", "Transition between scenes"))
@@ -3986,24 +4130,61 @@ impl Dock {
                 menu = menu.label(tr("Transición", "Transition"));
                 for kind in TransitionKind::ALL {
                     let weak = weak.clone();
-                    menu = menu.item(PopupMenuItem::new(kind.label()).checked(kind == transition.kind).on_click(
-                        move |_, _, cx| {
-                            weak.update(cx, |m, cx| m.set_transition(Some(kind), None, cx)).ok();
-                        },
-                    ));
+                    let checked = transition.custom_id.is_none() && kind == transition.kind;
+                    menu = menu.item(PopupMenuItem::new(kind.label()).checked(checked).on_click(move |_, _, cx| {
+                        weak.update(cx, |m, cx| m.set_transition(Some(kind), None, cx)).ok();
+                    }));
                 }
+                if !custom_transitions.is_empty() {
+                    menu = menu.separator().label(tr("Personalizadas", "Custom"));
+                    for custom in &custom_transitions {
+                        let weak = weak.clone();
+                        let tid = custom.id;
+                        let checked = transition.custom_id == Some(tid);
+                        let icon = if custom.kind == TransitionKind::Stinger {
+                            AppIcon::Film.icon()
+                        } else {
+                            AppIcon::Blend.icon()
+                        };
+                        menu = menu.item(
+                            PopupMenuItem::new(custom.name.clone())
+                                .icon(icon.mr_1())
+                                .checked(checked)
+                                .on_click(move |_, _, cx| {
+                                    weak.update(cx, |m, cx| m.select_custom_transition(tid, cx)).ok();
+                                }),
+                        );
+                    }
+                }
+                let duration_disabled = matches!(transition.kind, TransitionKind::Cut | TransitionKind::Stinger);
                 menu = menu.separator().label(tr("Duración", "Duration"));
                 for ms in TRANSITION_DURATIONS {
                     let weak = weak.clone();
                     let item = PopupMenuItem::new(format!("{ms} ms"))
-                        .checked(ms == transition.duration_ms)
-                        .disabled(transition.kind == TransitionKind::Cut)
+                        .checked(!duration_disabled && ms == transition.duration_ms)
+                        .disabled(duration_disabled)
                         .on_click(move |_, _, cx| {
                             weak.update(cx, |m, cx| m.set_transition(None, Some(ms), cx)).ok();
                         });
                     menu = menu.item(item);
                 }
-                menu
+                let weak_quick = weak.clone();
+                let weak_mgr = weak.clone();
+                menu.separator()
+                    .item(
+                        PopupMenuItem::new(tr("Añadir Stinger (vídeo)…", "Add Stinger (video)…"))
+                            .icon(AppIcon::Film.icon().mr_1())
+                            .on_click(move |_, window, cx| {
+                                weak_quick.update(cx, |_, cx| dialogs::quick_add_stinger(window, cx)).ok();
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new(tr("Gestionar transiciones…", "Manage transitions…"))
+                            .icon(Icon::new(IconName::Settings).mr_1())
+                            .on_click(move |_, window, cx| {
+                                weak_mgr.update(cx, |m, cx| dialogs::manage_transitions(m, window, cx)).ok();
+                            }),
+                    )
             });
         let body = v_flex()
             .size_full()

@@ -1425,6 +1425,25 @@ impl Compositor {
         self.full_canvas_layer(LayerContent::Frame(LayerFrame::Live(frame, None)), opacity)
     }
 
+    /// Capa que cubre todo el lienzo manteniendo relación de aspecto (centrada, estilo cover)
+    /// para vídeos Stinger en lienzos horizontales y verticales.
+    pub fn cover_layer(&self, frame: PixelBuffer, opacity: f32) -> Layer {
+        let (cw, ch) = (self.canvas.0.max(1) as f32, self.canvas.1.max(1) as f32);
+        let (fw, fh) = (frame.width().max(1) as f32, frame.height().max(1) as f32);
+        let scale = (cw / fw).max(ch / fh);
+        let (w, h) = (fw * scale, fh * scale);
+        Layer {
+            content: LayerContent::Frame(LayerFrame::Live(frame, None)),
+            x: (cw - w) * 0.5,
+            y: (ch - h) * 0.5,
+            w,
+            h,
+            opacity,
+            region: FULL_REGION,
+            fx: LayerFx::default(),
+        }
+    }
+
     fn full_canvas_layer(&self, content: LayerContent, opacity: f32) -> Layer {
         Layer {
             content,

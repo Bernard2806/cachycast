@@ -4,10 +4,11 @@ use super::main_view::{Devices, MainView};
 use super::{AppIcon, palette, parse_hex_color};
 use crate::config::{
     BROWSER_FPS, BrowserSource, COUNTDOWN_MAX_SECS, ChatBackground, ChatFeed, ChatPlatforms, ChatPreset, Countdown,
-    CountdownFont, CountdownFormat, CountdownState, CountdownWeight, Crop, Effects, Mask, Platform, SourceKind,
-    TwitchAlertStyle, now_ms,
+    CountdownFont, CountdownFormat, CountdownState, CountdownWeight, Crop, CustomTransition, Effects, Mask, Platform,
+    SceneTransition, SourceKind, StingerConfig, TransitionKind, TwitchAlertStyle, now_ms,
 };
 use crate::engine::devices::{self, DeviceInfo, DisplayInfo};
+use crate::engine::media::VideoProbe;
 use crate::i18n::tr;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::{DialogAction, DialogClose, DialogFooter};
@@ -19,7 +20,8 @@ use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, WindowExt as _, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _, StyledExt as _, WindowExt as _,
+    h_flex, v_flex,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -121,11 +123,8 @@ pub fn add_source(m: &mut MainView, kind: NewSource, window: &mut Window, cx: &m
                 this.update_in(cx, |m, window, cx| {
                     if !is_supported_video(&path) {
                         window.push_notification(
-                            Notification::warning(tr(
-                                "macOS sólo reproduce MP4, MOV y M4V. Convierte el archivo a uno de esos formatos.",
-                                "macOS only plays MP4, MOV and M4V. Convert the file to one of those formats.",
-                            ))
-                            .title(tr("Formato de vídeo no compatible", "Unsupported video format")),
+                            Notification::warning(unsupported_video_message())
+                                .title(tr("Formato de vídeo no compatible", "Unsupported video format")),
                             cx,
                         );
                         return;
@@ -171,10 +170,34 @@ pub fn add_source(m: &mut MainView, kind: NewSource, window: &mut Window, cx: &m
     }
 }
 
-/// Contenedores que AVFoundation sabe abrir.
+/// Formatos de vídeo admitidos en la plataforma actual.
 fn is_supported_video(path: &std::path::Path) -> bool {
     let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-    matches!(ext.as_str(), "mp4" | "m4v" | "mov" | "qt" | "3gp" | "3g2")
+    #[cfg(target_os = "macos")]
+    {
+        matches!(ext.as_str(), "mp4" | "m4v" | "mov" | "qt" | "3gp" | "3g2")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        matches!(ext.as_str(), "webm" | "mov" | "mp4" | "m4v" | "mkv" | "avi" | "gif" | "ogv" | "qt" | "3gp" | "3g2")
+    }
+}
+
+fn unsupported_video_message() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        tr(
+            "macOS sólo reproduce MP4, MOV y M4V. Convierte el archivo a uno de esos formatos.",
+            "macOS only plays MP4, MOV and M4V. Convert the file to one of those formats.",
+        )
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        tr(
+            "Formato no compatible. Usa WebM, MOV, MP4, MKV o GIF.",
+            "Unsupported format. Use WebM, MOV, MP4, MKV or GIF.",
+        )
+    }
 }
 
 /// Una pantalla tal y como se ofrece para elegirla.
@@ -1982,6 +2005,868 @@ pub fn edit_source(m: &mut MainView, id: u64, window: &mut Window, cx: &mut Cont
             .child(div().max_h(px(560.)).overflow_y_scrollbar().child(super::measured::Measured::element(&body, cx)))
             .footer(DialogFooter::new().child(DialogClose::new().trigger(|b: Button| b.primary().label(tr("Hecho", "Done")))))
     });
+}
+
+// ---------- Gestor de transiciones personalizadas (Stingers, presets y por escena) ----------
+
+struct TransitionManager {
+    main: WeakEntity<MainView>,
+    selected: Option<u64>,
+    name: Entity<InputState>,
+    path: Entity<InputState>,
+    vertical_path: Entity<InputState>,
+    point_ms: Entity<InputState>,
+    duration_ms: Entity<InputState>,
+    volume: Entity<SliderState>,
+    /// Último archivo analizado con `probe_video` y su resultado.
+    probed: Option<(String, Option<VideoProbe>)>,
+    /// Evita realimentar cambios programáticos al cargar otra transición en los inputs.
+    loading: bool,
+    _subs: Vec<Subscription>,
+}
+
+impl TransitionManager {
+    fn new(m: &MainView, main: WeakEntity<MainView>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let initial = m
+            .config
+            .transition
+            .custom_id
+            .filter(|id| m.config.custom_transition(*id).is_some())
+            .or_else(|| m.config.transitions.first().map(|t| t.id));
+        let selected_item = initial.and_then(|id| m.config.custom_transition(id).cloned());
+        let stinger = selected_item.as_ref().and_then(|t| t.stinger.as_ref());
+
+        let name = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(selected_item.as_ref().map_or_else(String::new, |t| t.name.clone()))
+                .placeholder(tr("Ej. Stinger principal", "e.g. Main stinger"))
+        });
+        let path = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(stinger.map_or_else(String::new, |s| s.path.clone()))
+                .placeholder(tr("/ruta/a/transicion.webm", "/path/to/transition.webm"))
+        });
+        let vertical_path = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(stinger.map_or_else(String::new, |s| s.vertical_path.clone()))
+                .placeholder(tr("Opcional: vídeo 9:16 (TikTok/Shorts)", "Optional: 9:16 video (TikTok/Shorts)"))
+        });
+        let point_ms = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(stinger.map_or(500, |s| s.transition_point_ms).to_string())
+                .placeholder("500")
+        });
+        let duration_ms = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(selected_item.as_ref().map_or(300, |t| t.duration_ms).to_string())
+                .placeholder("300")
+        });
+        let volume = cx.new(|_| {
+            SliderState::new()
+                .min(0.)
+                .max(1.)
+                .step(0.05)
+                .default_value(stinger.map_or(1.0, StingerConfig::clamped_volume))
+        });
+
+        let mut subs = Vec::new();
+        subs.push(cx.subscribe(&name, |this: &mut Self, state, ev: &InputEvent, cx| {
+            if !matches!(ev, InputEvent::Change) || this.loading {
+                return;
+            }
+            let val = state.read(cx).value().to_string();
+            this.edit_selected(cx, |t| t.name = val);
+        }));
+        subs.push(cx.subscribe_in(&path, window, |this: &mut Self, state, ev: &InputEvent, window, cx| {
+            if !matches!(ev, InputEvent::Change) || this.loading {
+                return;
+            }
+            let val = state.read(cx).value().trim().to_string();
+            this.edit_selected(cx, |t| {
+                t.stinger.get_or_insert_with(StingerConfig::default).path = val.clone();
+            });
+            this.probe_path(val, false, window, cx);
+        }));
+        subs.push(cx.subscribe(&vertical_path, |this: &mut Self, state, ev: &InputEvent, cx| {
+            if !matches!(ev, InputEvent::Change) || this.loading {
+                return;
+            }
+            let val = state.read(cx).value().trim().to_string();
+            this.edit_selected(cx, |t| {
+                t.stinger.get_or_insert_with(StingerConfig::default).vertical_path = val;
+            });
+        }));
+        subs.push(cx.subscribe(&point_ms, |this: &mut Self, state, ev: &InputEvent, cx| {
+            if !matches!(ev, InputEvent::Change) || this.loading {
+                return;
+            }
+            if let Ok(ms) = state.read(cx).value().trim().parse::<u32>() {
+                let ms = ms.min(60_000);
+                this.edit_selected(cx, |t| {
+                    t.stinger.get_or_insert_with(StingerConfig::default).transition_point_ms = ms;
+                });
+            }
+        }));
+        subs.push(cx.subscribe(&duration_ms, |this: &mut Self, state, ev: &InputEvent, cx| {
+            if !matches!(ev, InputEvent::Change) || this.loading {
+                return;
+            }
+            if let Ok(ms) = state.read(cx).value().trim().parse::<u32>()
+                && (50..=5000).contains(&ms)
+            {
+                this.edit_selected(cx, |t| t.duration_ms = ms);
+            }
+        }));
+        subs.push(cx.subscribe(&volume, |this: &mut Self, _, ev: &SliderEvent, cx| {
+            if this.loading {
+                return;
+            }
+            let SliderEvent::Change(val) = ev else { return };
+            let vol = val.start().clamp(0.0, 1.0);
+            this.edit_selected(cx, |t| {
+                t.stinger.get_or_insert_with(StingerConfig::default).volume = vol;
+            });
+        }));
+
+        let initial_path = stinger.map(|s| s.path.clone()).unwrap_or_default();
+        let mut mgr = Self {
+            main,
+            selected: initial,
+            name,
+            path,
+            vertical_path,
+            point_ms,
+            duration_ms,
+            volume,
+            probed: None,
+            loading: false,
+            _subs: subs,
+        };
+        if !initial_path.is_empty() {
+            mgr.probe_path(initial_path, false, window, cx);
+        }
+        mgr
+    }
+
+    fn current(&self, cx: &App) -> Option<CustomTransition> {
+        let id = self.selected?;
+        self.main.upgrade()?.read(cx).config.custom_transition(id).cloned()
+    }
+
+    fn edit_selected(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut CustomTransition)) {
+        let Some(mut item) = self.current(cx) else { return };
+        f(&mut item);
+        self.main.update(cx, |m, cx| m.upsert_custom_transition(item, cx)).ok();
+        cx.notify();
+    }
+
+    fn select(&mut self, id: Option<u64>, window: &mut Window, cx: &mut Context<Self>) {
+        self.selected = id;
+        let item = id.and_then(|id| self.main.upgrade()?.read(cx).config.custom_transition(id).cloned());
+        self.load_inputs(item.as_ref(), window, cx);
+        cx.notify();
+    }
+
+    fn load_inputs(&mut self, item: Option<&CustomTransition>, window: &mut Window, cx: &mut Context<Self>) {
+        self.loading = true;
+        let name = item.map_or_else(String::new, |t| t.name.clone());
+        let stinger = item.and_then(|t| t.stinger.as_ref());
+        let path = stinger.map_or_else(String::new, |s| s.path.clone());
+        let vertical_path = stinger.map_or_else(String::new, |s| s.vertical_path.clone());
+        let point = stinger.map_or(500, |s| s.transition_point_ms);
+        let dur = item.map_or(300, |t| t.duration_ms);
+        let vol = stinger.map_or(1.0, StingerConfig::clamped_volume);
+
+        self.name.update(cx, |s, cx| s.set_value(name, window, cx));
+        self.path.update(cx, |s, cx| s.set_value(path.clone(), window, cx));
+        self.vertical_path.update(cx, |s, cx| s.set_value(vertical_path, window, cx));
+        self.point_ms.update(cx, |s, cx| s.set_value(point.to_string(), window, cx));
+        self.duration_ms.update(cx, |s, cx| s.set_value(dur.to_string(), window, cx));
+        self.volume.update(cx, |s, cx| s.set_value(vol, window, cx));
+        self.loading = false;
+        self.probed = None;
+        if !path.is_empty() {
+            self.probe_path(path, false, window, cx);
+        }
+    }
+
+    fn probe_path(&mut self, path: String, auto_midpoint: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let trimmed = path.trim().to_string();
+        if trimmed.is_empty() {
+            self.probed = None;
+            cx.notify();
+            return;
+        }
+        let target_id = self.selected;
+        let lookup = trimmed.clone();
+        let task = cx.background_spawn(async move { crate::engine::media::probe_video(&lookup) });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            this.update_in(cx, |this, window, cx| {
+                if this.selected != target_id {
+                    return;
+                }
+                if auto_midpoint
+                    && let Some(cut) = result
+                        .as_ref()
+                        .and_then(|p| p.suggested_cut_ms.or_else(|| p.duration_ms.map(|d| (d / 2).max(50))))
+                {
+                    this.loading = true;
+                    this.point_ms.update(cx, |s, cx| s.set_value(cut.to_string(), window, cx));
+                    this.loading = false;
+                    this.edit_selected(cx, |t| {
+                        t.stinger.get_or_insert_with(StingerConfig::default).transition_point_ms = cut;
+                    });
+                }
+                this.probed = Some((trimmed, result));
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn add_transition(&mut self, kind: TransitionKind, window: &mut Window, cx: &mut Context<Self>) {
+        let count = self.main.upgrade().map_or(0, |m| m.read(cx).config.transitions.len());
+        let base = if kind == TransitionKind::Stinger {
+            tr("Stinger", "Stinger")
+        } else {
+            tr("Personalizada", "Custom")
+        };
+        let name = if count == 0 { base.to_string() } else { format!("{base} {}", count + 1) };
+        let item = if kind == TransitionKind::Stinger {
+            CustomTransition::new_stinger(name, "", 500)
+        } else {
+            CustomTransition::new_preset(name, kind, 500)
+        };
+        let id = item.id;
+        self.main
+            .update(cx, |m, cx| {
+                m.upsert_custom_transition(item, cx);
+            })
+            .ok();
+        self.select(Some(id), window, cx);
+    }
+
+    fn delete_transition(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        self.main.update(cx, |m, cx| m.delete_custom_transition(id, cx)).ok();
+        if self.selected == Some(id) {
+            let next = self.main.upgrade().and_then(|m| m.read(cx).config.transitions.first().map(|t| t.id));
+            self.select(next, window, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn browse_video(&mut self, vertical: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let target_id = self.selected;
+        let prompt = if vertical {
+            tr("Elegir vídeo Stinger vertical (9:16)", "Choose vertical Stinger video (9:16)")
+        } else {
+            tr("Elegir vídeo Stinger", "Choose Stinger video")
+        };
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(prompt.into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = paths.await else { return };
+            let Some(chosen) = paths.into_iter().next() else { return };
+            this.update_in(cx, |this, window, cx| {
+                if this.selected != target_id {
+                    return;
+                }
+                if !is_supported_video(&chosen) {
+                    window.push_notification(
+                        Notification::warning(unsupported_video_message())
+                            .title(tr("Formato de vídeo no compatible", "Unsupported video format")),
+                        cx,
+                    );
+                    return;
+                }
+                let path_str = chosen.to_string_lossy().to_string();
+                if vertical {
+                    this.loading = true;
+                    this.vertical_path.update(cx, |s, cx| s.set_value(path_str.clone(), window, cx));
+                    this.loading = false;
+                    this.edit_selected(cx, |t| {
+                        t.kind = TransitionKind::Stinger;
+                        t.stinger.get_or_insert_with(StingerConfig::default).vertical_path = path_str;
+                    });
+                    return;
+                }
+                let stem = chosen.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                let should_rename = this.current(cx).is_some_and(|t| {
+                    let n = t.name.trim();
+                    n.is_empty() || n.starts_with("Stinger") || n.starts_with("Personalizada") || n.starts_with("Custom")
+                });
+                this.loading = true;
+                this.path.update(cx, |s, cx| s.set_value(path_str.clone(), window, cx));
+                if should_rename && !stem.is_empty() {
+                    this.name.update(cx, |s, cx| s.set_value(stem.clone(), window, cx));
+                }
+                this.loading = false;
+                this.edit_selected(cx, |t| {
+                    if should_rename && !stem.is_empty() {
+                        t.name = stem;
+                    }
+                    t.kind = TransitionKind::Stinger;
+                    t.stinger.get_or_insert_with(StingerConfig::default).path = path_str.clone();
+                });
+                this.probe_path(path_str, true, window, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+}
+
+impl Render for TransitionManager {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let Some(main) = self.main.upgrade() else { return v_flex() };
+        let (transitions, active_custom_id, scenes, default_dur) = {
+            let m = main.read(cx);
+            (
+                m.config.transitions.clone(),
+                m.config.transition.custom_id,
+                m.config.scenes.clone(),
+                m.config.transition.duration_ms,
+            )
+        };
+        let selected_item = self.selected.and_then(|id| transitions.iter().find(|t| t.id == id).cloned());
+
+        let header = h_flex()
+            .gap_2()
+            .child(
+                Button::new("tr-add-stinger")
+                    .small()
+                    .primary()
+                    .icon(AppIcon::Film.icon())
+                    .label(tr("Añadir Stinger", "Add Stinger"))
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.add_transition(TransitionKind::Stinger, window, cx);
+                    })),
+            )
+            .child(
+                Button::new("tr-add-preset")
+                    .small()
+                    .outline()
+                    .icon(AppIcon::Blend.icon())
+                    .label(tr("Añadir preset", "Add preset"))
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.add_transition(TransitionKind::Fade, window, cx);
+                    })),
+            );
+
+        let list = if transitions.is_empty() {
+            div()
+                .p_4()
+                .rounded(theme.radius)
+                .border_1()
+                .border_color(theme.border)
+                .text_center()
+                .text_sm()
+                .text_color(theme.muted_foreground)
+                .child(tr(
+                    "Aún no tienes transiciones personalizadas. Añade un Stinger (vídeo con transparencia) o un preset con duración propia.",
+                    "No custom transitions yet. Add a Stinger (video with transparency) or a preset with custom duration.",
+                ))
+                .into_any_element()
+        } else {
+            let rows = transitions.iter().enumerate().map(|(ix, item)| {
+                let id = item.id;
+                let is_selected = self.selected == Some(id);
+                let is_active = active_custom_id == Some(id);
+                let icon = if item.kind == TransitionKind::Stinger {
+                    AppIcon::Film.icon()
+                } else {
+                    AppIcon::Blend.icon()
+                };
+                h_flex()
+                    .id(("custom-tr", ix))
+                    .px_2()
+                    .py_1p5()
+                    .gap_2()
+                    .rounded(theme.radius)
+                    .cursor_pointer()
+                    .when(is_selected, |el| el.bg(palette::row_selected()))
+                    .when(!is_selected, |el| el.hover(|s| s.bg(palette::row_hover())))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.select(Some(id), window, cx);
+                    }))
+                    .child(icon.small().text_color(theme.muted_foreground))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().truncate().text_sm().child(item.name.clone()))
+                            .child(div().truncate().text_xs().text_color(theme.muted_foreground).child(item.detail())),
+                    )
+                    .child(if is_active {
+                        div()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_full()
+                            .bg(palette::accent().opacity(0.18))
+                            .text_xs()
+                            .text_color(palette::accent())
+                            .child(tr("Activa", "Active"))
+                            .into_any_element()
+                    } else {
+                        Button::new(("tr-use", ix))
+                            .ghost()
+                            .xsmall()
+                            .label(tr("Usar", "Use"))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.main.update(cx, |m, cx| m.select_custom_transition(id, cx)).ok();
+                                cx.notify();
+                            }))
+                            .into_any_element()
+                    })
+                    .child(
+                        Button::new(("tr-del", ix))
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Delete)
+                            .tooltip(tr("Eliminar transición", "Delete transition"))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                this.delete_transition(id, window, cx);
+                            })),
+                    )
+            });
+            v_flex()
+                .p_1()
+                .gap_0p5()
+                .rounded(theme.radius)
+                .border_1()
+                .border_color(theme.border)
+                .max_h(px(160.))
+                .overflow_y_scrollbar()
+                .children(rows)
+                .into_any_element()
+        };
+
+        let editor = selected_item.map(|item| {
+            let kind = item.kind;
+            let view = cx.entity().downgrade();
+            let kind_options: Vec<(&'static str, TransitionKind)> =
+                TransitionKind::CUSTOM_KINDS.iter().map(|&k| (k.label(), k)).collect();
+            let kind_picker = picker("tr-kind", kind_options, kind, move |next_kind, window, cx| {
+                view.update(cx, |this, cx| {
+                    this.edit_selected(cx, |t| {
+                        t.kind = next_kind;
+                        if next_kind == TransitionKind::Stinger && t.stinger.is_none() {
+                            t.stinger = Some(StingerConfig::default());
+                        }
+                    });
+                    if let Some(updated) = this.current(cx) {
+                        this.load_inputs(Some(&updated), window, cx);
+                    }
+                })
+                .ok();
+            });
+
+            let stinger_section = (kind == TransitionKind::Stinger).then(|| {
+                let stinger = item.stinger.clone().unwrap_or_default();
+                let path_trimmed = stinger.path.trim();
+                let missing = !path_trimmed.is_empty() && !std::path::Path::new(path_trimmed).is_file();
+                let probe = self
+                    .probed
+                    .as_ref()
+                    .filter(|(p, _)| p == path_trimmed)
+                    .and_then(|(_, res)| res.as_ref());
+                let duration_ms = probe.and_then(|p| p.duration_ms);
+                let suggested_cut_ms =
+                    probe.and_then(|p| p.suggested_cut_ms.or_else(|| p.duration_ms.map(|d| (d / 2).max(50))));
+                let opaque_warning = probe.is_some_and(|p| !p.has_alpha);
+                let probe_summary = probe.map(|p| {
+                    let dur = p
+                        .duration_ms
+                        .map(|ms| format!(" · {:.2} s", ms as f64 / 1000.0))
+                        .unwrap_or_default();
+                    let alpha = if p.has_alpha {
+                        tr(" · Con alfa", " · With alpha")
+                    } else {
+                        tr(" · Sin alfa (opaco)", " · No alpha (opaque)")
+                    };
+                    let audio = if p.has_audio {
+                        tr(" · Con audio", " · With audio")
+                    } else {
+                        tr(" · Sin audio", " · No audio")
+                    };
+                    format!("{}×{} · {:.0} fps{dur}{alpha}{audio}", p.width, p.height, p.fps)
+                });
+                let v_trimmed = stinger.vertical_path.trim();
+                let v_missing = !v_trimmed.is_empty() && !std::path::Path::new(v_trimmed).is_file();
+                let alpha_tip = if cfg!(target_os = "macos") {
+                    tr(
+                        "Usa un vídeo con canal alfa (MOV ProRes 4444 o HEVC con alfa).",
+                        "Use a video with an alpha channel (MOV ProRes 4444 or HEVC with alpha).",
+                    )
+                } else {
+                    tr(
+                        "Usa un vídeo con canal alfa (WebM VP8/VP9, MOV ProRes 4444 o GIF).",
+                        "Use a video with an alpha channel (WebM VP8/VP9, MOV ProRes 4444 or GIF).",
+                    )
+                };
+                let pct_hint = duration_ms.filter(|&d| d > 0).map(|d| {
+                    let pct = ((stinger.transition_point_ms as f64 / d as f64) * 100.0).clamp(0.0, 100.0);
+                    trf!(
+                        "Momento del cambio de escena ({pct:.0} % del vídeo)",
+                        "Scene switch point ({pct:.0}% of video)"
+                    )
+                });
+                let vol = stinger.clamped_volume();
+                let muted = stinger.muted;
+
+                v_flex()
+                    .gap_2p5()
+                    .child(row(
+                        tr("Vídeo", "Video"),
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .child(div().flex_1().min_w_0().child(Input::new(&self.path)))
+                                    .child(
+                                        Button::new("tr-browse")
+                                            .small()
+                                            .outline()
+                                            .label(tr("Elegir…", "Browse…"))
+                                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                                this.browse_video(false, window, cx);
+                                            })),
+                                    ),
+                            )
+                            .when(missing, |el| {
+                                el.child(div().text_xs().text_color(palette::warn()).child(tr(
+                                    "El archivo no existe en disco.",
+                                    "File does not exist on disk.",
+                                )))
+                            })
+                            .when_some(probe_summary, |el, info| {
+                                let color = if opaque_warning { palette::warn() } else { palette::ok() };
+                                el.child(div().text_xs().text_color(color).child(info))
+                            })
+                            .child(div().text_xs().text_color(theme.muted_foreground).child(alpha_tip)),
+                        cx,
+                    ))
+                    .child(row(
+                        tr("Vertical", "Vertical"),
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .child(div().flex_1().min_w_0().child(Input::new(&self.vertical_path)))
+                                    .child(
+                                        Button::new("tr-browse-vert")
+                                            .small()
+                                            .outline()
+                                            .label(tr("Elegir…", "Browse…"))
+                                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                                this.browse_video(true, window, cx);
+                                            })),
+                                    )
+                                    .when(!v_trimmed.is_empty(), |el| {
+                                        el.child(
+                                            Button::new("tr-clear-vert")
+                                                .small()
+                                                .ghost()
+                                                .icon(IconName::Close)
+                                                .tooltip(tr("Usar el vídeo horizontal", "Use horizontal video"))
+                                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                                    this.loading = true;
+                                                    this.vertical_path.update(cx, |s, cx| s.set_value(String::new(), window, cx));
+                                                    this.loading = false;
+                                                    this.edit_selected(cx, |t| {
+                                                        t.stinger.get_or_insert_with(StingerConfig::default).vertical_path.clear();
+                                                    });
+                                                })),
+                                        )
+                                    }),
+                            )
+                            .when(v_missing, |el| {
+                                el.child(div().text_xs().text_color(palette::warn()).child(tr(
+                                    "El archivo vertical no existe en disco.",
+                                    "Vertical file does not exist on disk.",
+                                )))
+                            }),
+                        cx,
+                    ))
+                    .child(row(
+                        tr("Punto (ms)", "Point (ms)"),
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .child(div().w(px(120.)).child(Input::new(&self.point_ms)))
+                                    .when_some(suggested_cut_ms, |el, cut| {
+                                        el.child(
+                                            Button::new("tr-midpoint")
+                                                .small()
+                                                .outline()
+                                                .label(trf!("Auto ({cut} ms)", "Auto ({cut} ms)"))
+                                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                                    this.loading = true;
+                                                    this.point_ms.update(cx, |s, cx| s.set_value(cut.to_string(), window, cx));
+                                                    this.loading = false;
+                                                    this.edit_selected(cx, |t| {
+                                                        t.stinger
+                                                            .get_or_insert_with(StingerConfig::default)
+                                                            .transition_point_ms = cut;
+                                                    });
+                                                })),
+                                        )
+                                    }),
+                            )
+                            .child(div().text_xs().text_color(theme.muted_foreground).child(
+                                pct_hint.unwrap_or_else(|| {
+                                    tr(
+                                        "Milisegundos desde el inicio del vídeo en que cambia a la nueva escena.",
+                                        "Milliseconds from video start when switching to the incoming scene.",
+                                    )
+                                    .to_string()
+                                }),
+                            )),
+                        cx,
+                    ))
+                    .child(row(
+                        tr("Audio", "Audio"),
+                        v_flex()
+                            .gap_2()
+                            .child(
+                                Switch::new("tr-stinger-mute")
+                                    .small()
+                                    .label(tr("Silenciar audio del vídeo", "Mute video audio"))
+                                    .checked(muted)
+                                    .on_change(cx.listener(|this, on: &bool, _, cx| {
+                                        let on = *on;
+                                        this.edit_selected(cx, |t| {
+                                            t.stinger.get_or_insert_with(StingerConfig::default).muted = on;
+                                        });
+                                    })),
+                            )
+                            .when(!muted, |el| {
+                                el.child(
+                                    h_flex()
+                                        .gap_3()
+                                        .child(div().flex_1().child(Slider::new(&self.volume)))
+                                        .child(div().w(px(40.)).text_xs().child(format!("{:.0} %", vol * 100.0))),
+                                )
+                            }),
+                        cx,
+                    ))
+            });
+
+            let duration_section = matches!(kind, TransitionKind::Fade | TransitionKind::FadeToBlack).then(|| {
+                row(
+                    tr("Duración (ms)", "Duration (ms)"),
+                    h_flex()
+                        .gap_2()
+                        .child(div().w(px(120.)).child(Input::new(&self.duration_ms)))
+                        .child(div().text_xs().text_color(theme.muted_foreground).child("50–5000 ms")),
+                    cx,
+                )
+            });
+
+            v_flex()
+                .p_3()
+                .gap_2p5()
+                .rounded(theme.radius)
+                .border_1()
+                .border_color(theme.border)
+                .child(row(tr("Nombre", "Name"), Input::new(&self.name), cx))
+                .child(row(tr("Tipo", "Type"), kind_picker, cx))
+                .when_some(stinger_section, |el, s| el.child(s))
+                .when_some(duration_section, |el, d| el.child(d))
+        });
+
+        // Sección «Transición por escena»: permite asignar cualquier transición a cada escena.
+        let scene_rows = scenes.iter().enumerate().map(|(ix, scene)| {
+            let sid = scene.id;
+            let current_tr = scene.transition.clone();
+            let current_label = match &current_tr {
+                None => tr("Global (predeterminada)", "Global (default)").to_string(),
+                Some(SceneTransition::Builtin { kind: TransitionKind::Cut, .. }) => {
+                    TransitionKind::Cut.label().to_string()
+                }
+                Some(SceneTransition::Builtin { kind, duration_ms }) => format!("{} ({duration_ms} ms)", kind.label()),
+                Some(SceneTransition::Custom(id)) => transitions
+                    .iter()
+                    .find(|t| t.id == *id)
+                    .map_or_else(|| tr("Global (predeterminada)", "Global (default)").to_string(), |t| t.name.clone()),
+            };
+            let custom_list = transitions.clone();
+            let weak_main = self.main.clone();
+            let view = cx.entity().downgrade();
+            let dropdown = Button::new(("scene-tr-pick", ix))
+                .outline()
+                .small()
+                .label(current_label)
+                .dropdown_caret(true)
+                .dropdown_menu(move |mut menu, _, _| {
+                    let wm = weak_main.clone();
+                    let vw = view.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(tr("Global (predeterminada)", "Global (default)"))
+                            .checked(current_tr.is_none())
+                            .on_click(move |_, _, cx| {
+                                wm.update(cx, |m, cx| m.set_scene_transition(sid, None, cx)).ok();
+                                vw.update(cx, |_, cx| cx.notify()).ok();
+                            }),
+                    );
+                    menu = menu.separator();
+                    for kind in TransitionKind::ALL {
+                        let wm = weak_main.clone();
+                        let vw = view.clone();
+                        let dur = if kind == TransitionKind::Cut { 0 } else { default_dur };
+                        let checked =
+                            matches!(current_tr, Some(SceneTransition::Builtin { kind: k, .. }) if k == kind);
+                        let label = if kind == TransitionKind::Cut {
+                            kind.label().to_string()
+                        } else {
+                            format!("{} ({dur} ms)", kind.label())
+                        };
+                        menu = menu.item(PopupMenuItem::new(label).checked(checked).on_click(move |_, _, cx| {
+                            wm.update(cx, |m, cx| {
+                                m.set_scene_transition(sid, Some(SceneTransition::Builtin { kind, duration_ms: dur }), cx)
+                            })
+                            .ok();
+                            vw.update(cx, |_, cx| cx.notify()).ok();
+                        }));
+                    }
+                    if !custom_list.is_empty() {
+                        menu = menu.separator().label(tr("Personalizadas", "Custom"));
+                        for custom in &custom_list {
+                            let wm = weak_main.clone();
+                            let vw = view.clone();
+                            let tid = custom.id;
+                            let checked = current_tr == Some(SceneTransition::Custom(tid));
+                            menu = menu.item(PopupMenuItem::new(custom.name.clone()).checked(checked).on_click(
+                                move |_, _, cx| {
+                                    wm.update(cx, |m, cx| {
+                                        m.set_scene_transition(sid, Some(SceneTransition::Custom(tid)), cx)
+                                    })
+                                    .ok();
+                                    vw.update(cx, |_, cx| cx.notify()).ok();
+                                },
+                            ));
+                        }
+                    }
+                    menu
+                });
+            h_flex()
+                .gap_3()
+                .justify_between()
+                .child(div().flex_1().min_w_0().truncate().text_sm().child(scene.name.clone()))
+                .child(dropdown)
+        });
+
+        let scenes_section = v_flex()
+            .gap_2()
+            .pt_1()
+            .child(
+                div()
+                    .text_xs()
+                    .font_bold()
+                    .text_color(theme.muted_foreground)
+                    .child(tr("TRANSICIÓN POR ESCENA (AL ENTRAR)", "PER-SCENE TRANSITION (ON ENTER)")),
+            )
+            .child(
+                v_flex()
+                    .p_2p5()
+                    .gap_2()
+                    .rounded(theme.radius)
+                    .border_1()
+                    .border_color(theme.border)
+                    .children(scene_rows),
+            );
+
+        v_flex()
+            .gap_3()
+            .child(header)
+            .child(list)
+            .when_some(editor, |el, e| el.child(e))
+            .child(scenes_section)
+    }
+}
+
+pub fn manage_transitions(m: &mut MainView, window: &mut Window, cx: &mut Context<MainView>) {
+    let main = cx.entity().downgrade();
+    let entity = cx.new(|cx| TransitionManager::new(m, main, window, cx));
+    let body = cx.new(|_| super::measured::Measured::new(entity));
+    window.open_dialog(cx, move |dialog, _, cx| {
+        dialog
+            .title(tr("Transiciones personalizadas", "Custom transitions"))
+            .w(px(600.))
+            .child(div().max_h(px(560.)).overflow_y_scrollbar().child(super::measured::Measured::element(&body, cx)))
+            .footer(DialogFooter::new().child(DialogClose::new().trigger(|b: Button| b.primary().label(tr("Hecho", "Done")))))
+    });
+}
+
+/// Acceso directo en 1 clic: elige un vídeo renderizado (`.webm`, `.mov`, …),
+/// autodetecta el punto de cambio de escena y lo activa como transición Stinger.
+pub fn quick_add_stinger(window: &mut Window, cx: &mut Context<MainView>) {
+    let paths = cx.prompt_for_paths(PathPromptOptions {
+        files: true,
+        directories: false,
+        multiple: false,
+        prompt: Some(tr("Añadir transición Stinger (vídeo)", "Add Stinger transition (video)").into()),
+    });
+    cx.spawn_in(window, async move |this, cx| {
+        let Ok(Ok(Some(paths))) = paths.await else { return };
+        let Some(chosen) = paths.into_iter().next() else { return };
+        if !is_supported_video(&chosen) {
+            let _ = this.update_in(cx, |_, window, cx| {
+                window.push_notification(
+                    Notification::warning(unsupported_video_message())
+                        .title(tr("Formato de vídeo no compatible", "Unsupported video format")),
+                    cx,
+                );
+            });
+            return;
+        }
+        let path_str = chosen.to_string_lossy().to_string();
+        let name = chosen
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Stinger".into());
+        let probe_path = path_str.clone();
+        let probe = cx.background_spawn(async move { crate::engine::media::probe_video(&probe_path) }).await;
+        let cut_ms = probe
+            .as_ref()
+            .and_then(|p| p.suggested_cut_ms.or_else(|| p.duration_ms.map(|d| (d / 2).max(50))))
+            .unwrap_or(500);
+        let opaque = probe.as_ref().is_some_and(|p| !p.has_alpha);
+
+        let _ = this.update_in(cx, |m, window, cx| {
+            let custom = CustomTransition::new_stinger(name.clone(), path_str, cut_ms);
+            let id = custom.id;
+            m.upsert_custom_transition(custom, cx);
+            m.select_custom_transition(id, cx);
+            let msg = if opaque {
+                trf!(
+                    "«{name}» activado (cambio en {cut_ms} ms). Aviso: este archivo no tiene canal alfa (es opaco).",
+                    "“{name}” active (switch at {cut_ms} ms). Note: this file has no alpha channel (opaque)."
+                )
+            } else {
+                trf!(
+                    "Stinger «{name}» activado · cambio automático en {cut_ms} ms.",
+                    "Stinger “{name}” active · auto switch at {cut_ms} ms."
+                )
+            };
+            let note = if opaque { Notification::warning(msg) } else { Notification::info(msg) };
+            window.push_notification(note, cx);
+        });
+    })
+    .detach();
 }
 
 #[cfg(test)]

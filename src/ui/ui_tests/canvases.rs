@@ -1,7 +1,9 @@
 //! Lienzo vertical, transiciones, efectos, fuente de navegador y comprobaciones previas.
 
 use super::{frame, open, open_shell, test_config};
-use crate::config::{BrowserSource, Canvas, Mask, Platform, SourceKind, TransitionKind};
+use crate::config::{
+    BrowserSource, Canvas, CustomTransition, Mask, Platform, SceneTransition, SourceKind, TransitionKind,
+};
 use crate::engine::FrameHealth;
 use crate::ui::main_view::{format_count, preflight_problems};
 use crate::ui::dialogs;
@@ -136,10 +138,27 @@ fn transitions_follow_the_settings(cx: &mut TestAppContext) {
             assert!(m.engine.in_transition(), "por defecto, fundido al cambiar de escena");
             m.set_transition(Some(TransitionKind::Cut), None, cx);
             let first = m.config.scenes[0].id;
+            let second = m.config.scenes[1].id;
             m.config.active_scene = first;
             m.scene_changed(cx);
             assert!(!m.engine.in_transition(), "el corte es instantáneo");
             assert_eq!(m.config.transition.kind, TransitionKind::Cut);
+
+            // Añadir transición personalizada y asignarla a la segunda escena (mientras la global es Cut).
+            let custom = CustomTransition::new_preset("Suave", TransitionKind::FadeToBlack, 600);
+            let custom_id = custom.id;
+            m.upsert_custom_transition(custom, cx);
+            m.set_scene_transition(second, Some(SceneTransition::Custom(custom_id)), cx);
+            m.config.active_scene = second;
+            m.scene_changed(cx);
+            assert!(m.engine.in_transition(), "la transición por escena anula el corte global");
+
+            // Seleccionar la personalizada como global actualiza la etiqueta y se limpia al borrarla.
+            m.select_custom_transition(custom_id, cx);
+            assert_eq!(m.config.active_transition_label(), "Suave · 600 ms");
+            m.delete_custom_transition(custom_id, cx);
+            assert!(m.config.transition.custom_id.is_none());
+            assert!(m.config.scenes[1].transition.is_none());
         });
     })
     .unwrap();
