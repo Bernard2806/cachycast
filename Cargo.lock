@@ -864,7 +864,7 @@ checksum = "cd17eb909a8c6a894926bfcc3400a4bb0e732f5a57d37b1f14e8b29e329bace8"
 
 [[package]]
 name = "cachycast"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "anyhow",
  "arrayvec",
