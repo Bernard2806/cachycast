@@ -2367,8 +2367,13 @@ fn paint_linux_frame(
             built
         }
     };
-    if let Some(img) = image {
-        let _ = window.paint_image(rect, rect, Corners::default(), img, 0, false);
+    if let Some(img) = image
+        && let Err(e) = window.paint_image(rect, rect, Corners::default(), img, 0, false)
+    {
+        static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            log::error!("No se pudo pintar el frame de preview ({canvas:?}): {e:#}");
+        }
     }
 }
 

@@ -394,10 +394,11 @@ fn build_gst_pipeline(
     let convert = gst::ElementFactory::make("videoconvert").build()?;
     let scale = gst::ElementFactory::make("videoscale").build()?;
     let scale_caps = gst::ElementFactory::make("capsfilter").build()?;
+    // No fijar `format=NV12`: `x265enc` y `openh264enc` requieren `I420`, mientras
+    // NVENC/VAAPI/`x264enc` siguen negociando `NV12` directamente vía `videoconvert`.
     scale_caps.set_property(
         "caps",
         gst::Caps::builder("video/x-raw")
-            .field("format", "NV12")
             .field("width", cfg.width.max(2) as i32)
             .field("height", cfg.height.max(2) as i32)
             .build(),

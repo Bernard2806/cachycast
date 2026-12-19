@@ -14,7 +14,9 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 use gstreamer_audio as gst_audio;
+#[cfg(not(test))]
 use gstreamer_video as gst_video;
+#[cfg(not(test))]
 use gstreamer_video::prelude::*;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -234,14 +236,16 @@ impl ScreenCapture {
                         run_system_audio(audio, flag);
                     }
                 }
-                ScreenTarget::Display { cursor, .. } => {
+                ScreenTarget::Display { display, cursor } => {
                     if let Some(slot) = slot {
-                        run_screen_capture(false, None, cursor, fps, slot, flag);
+                        let portal_key = portal_key_for_display(&display);
+                        run_screen_capture(false, None, portal_key, cursor, fps, slot, flag);
                     }
                 }
                 ScreenTarget::Window(wid) => {
                     if let Some(slot) = slot {
-                        run_screen_capture(true, Some(wid), true, fps, slot, flag);
+                        let portal_key = portal_key_for_window(wid);
+                        run_screen_capture(true, Some(wid), portal_key, true, fps, slot, flag);
                     }
                 }
             }
@@ -256,13 +260,115 @@ impl Drop for ScreenCapture {
     }
 }
 
-fn is_wayland() -> bool {
-    std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+/// Indica si la sesión actual es Wayland según `WAYLAND_DISPLAY` o `XDG_SESSION_TYPE`.
+pub fn is_wayland() -> bool {
+    is_wayland_env(
+        std::env::var_os("WAYLAND_DISPLAY").as_deref(),
+        std::env::var_os("XDG_SESSION_TYPE").as_deref(),
+    )
+}
+
+fn is_wayland_env(wayland_display: Option<&std::ffi::OsStr>, session_type: Option<&std::ffi::OsStr>) -> bool {
+    if wayland_display.is_some_and(|v| !v.is_empty()) {
+        return true;
+    }
+    session_type
+        .and_then(|v| v.to_str())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("wayland"))
+}
+
+/// Genera un identificador único no nulo (bit alto activo) para ventanas capturadas por el portal de Wayland,
+/// evitando colisiones entre varias fuentes de ventana y con XIDs reales de X11.
+pub fn next_wayland_window_id() -> u32 {
+    static NEXT_WAYLAND_WIN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+    let bump = NEXT_WAYLAND_WIN.fetch_add(1, Ordering::Relaxed);
+    let mixed = (crate::config::new_id() as u32).wrapping_add(bump.wrapping_mul(0x9E37_79B9));
+    0x8000_0000 | (mixed & 0x7FFF_FFFF)
+}
+
+fn portal_tokens() -> &'static parking_lot::Mutex<HashMap<String, String>> {
+    static TOKENS: std::sync::OnceLock<parking_lot::Mutex<HashMap<String, String>>> = std::sync::OnceLock::new();
+    TOKENS.get_or_init(|| parking_lot::Mutex::new(HashMap::new()))
+}
+
+fn portal_key_for_display(display: &DisplayRef) -> String {
+    match display {
+        DisplayRef::Uuid(uuid) => format!("display:uuid:{}", uuid.to_ascii_lowercase()),
+        DisplayRef::Id(id) => format!("display:id:{id}"),
+    }
+}
+
+fn portal_key_for_window(window_id: u32) -> String {
+    format!("window:{window_id}")
+}
+
+/// Olvida el `restore_token` en memoria de una fuente de pantalla/ventana para que
+/// al recargarla se vuelva a abrir el selector del sistema en Wayland.
+pub fn forget_capture(kind: &crate::config::SourceKind) {
+    let key = match kind {
+        crate::config::SourceKind::Display { display_id, uuid, .. } => {
+            portal_key_for_display(&DisplayRef::of(*display_id, uuid.as_deref()))
+        }
+        crate::config::SourceKind::Window { window_id, .. } => portal_key_for_window(*window_id),
+        _ => return,
+    };
+    portal_tokens().lock().remove(&key);
+}
+
+fn select_cursor_mode(
+    wanted_cursor: bool,
+    available: ashpd::enumflags2::BitFlags<ashpd::desktop::screencast::CursorMode>,
+) -> Option<ashpd::desktop::screencast::CursorMode> {
+    use ashpd::desktop::screencast::CursorMode;
+    let preferred = if wanted_cursor {
+        [CursorMode::Embedded, CursorMode::Metadata, CursorMode::Hidden]
+    } else {
+        [CursorMode::Hidden, CursorMode::Metadata, CursorMode::Embedded]
+    };
+    preferred.into_iter().find(|&mode| available.contains(mode))
+}
+
+fn video_capture_caps() -> gst::Caps {
+    // Sin restricción de framerate: KWin/Wayland suele negociar 0/1 (variable) o Hz > fps
+    // y el compositor ya muestrea el último frame disponible en `FrameSlot` al ritmo de salida.
+    gst::Caps::builder("video/x-raw").field("format", "BGRA").build()
+}
+
+#[cfg(not(test))]
+fn make_leaky_capture_queue() -> Result<gst::Element, gst::glib::BoolError> {
+    let queue = gst::ElementFactory::make("queue")
+        .property("max-size-buffers", 2u32)
+        .property("max-size-bytes", 0u32)
+        .property("max-size-time", 0u64)
+        .build()?;
+    // Evita retener buffers de PipeWire (KWin 6.6+ asigna ~3 buffers por stream).
+    queue.set_property_from_str("leaky", "downstream");
+    Ok(queue)
+}
+
+fn copy_bgra_frame(data: &[u8], stride: usize, w: usize, h: usize, force_opaque: bool) -> Vec<u8> {
+    let row_bytes = w * 4;
+    let mut bgra = vec![0u8; row_bytes * h];
+    for y in 0..h {
+        let s0 = y * stride;
+        let d0 = y * row_bytes;
+        if s0 + row_bytes <= data.len() {
+            let dst = &mut bgra[d0..d0 + row_bytes];
+            dst.copy_from_slice(&data[s0..s0 + row_bytes]);
+            if force_opaque {
+                for px in dst.chunks_exact_mut(4) {
+                    px[3] = 255;
+                }
+            }
+        }
+    }
+    bgra
 }
 
 fn run_screen_capture(
     window: bool,
     window_id: Option<u32>,
+    portal_key: String,
     cursor: bool,
     fps: u32,
     slot: Arc<FrameSlot>,
@@ -271,7 +377,7 @@ fn run_screen_capture(
     // En tests unitarios con IDs sintéticos no abrimos el diálogo interactivo del portal KDE/Wayland.
     #[cfg(test)]
     {
-        let _ = (window, window_id, cursor, fps, slot, stop);
+        let _ = (window, window_id, portal_key, cursor, fps, slot, stop);
         return;
     }
     #[cfg(not(test))]
@@ -282,10 +388,25 @@ fn run_screen_capture(
         }
 
         if is_wayland() {
-            if let Err(e) = run_wayland_portal_capture(window, cursor, fps, &slot, &stop) {
-                log::warn!("Captura por XDG Desktop Portal / PipeWire falló ({e}); intentando fallback X11");
-                if !stop.load(Ordering::Relaxed) {
-                    run_x11_capture(window_id, cursor, fps, &slot, &stop);
+            if let Err(e) = run_wayland_portal_capture(window, &portal_key, cursor, &slot, &stop) {
+                match e.downcast_ref::<ashpd::Error>() {
+                    Some(ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled)) => {
+                        log::info!(
+                            "Captura Wayland de {} cancelada por el usuario",
+                            if window { "ventana" } else { "pantalla" }
+                        );
+                    }
+                    Some(ashpd::Error::PortalNotFound(_)) => {
+                        log::error!(
+                            "No se encontró org.freedesktop.portal.ScreenCast ({e:#}). Instala/inicia xdg-desktop-portal y su backend (p. ej. xdg-desktop-portal-kde)."
+                        );
+                    }
+                    _ => {
+                        log::error!(
+                            "Captura Wayland de {} falló ({e:#}). No se usa fallback ximagesrc en Wayland.",
+                            if window { "ventana" } else { "pantalla" }
+                        );
+                    }
                 }
             }
         } else {
@@ -295,76 +416,187 @@ fn run_screen_capture(
 }
 
 #[cfg(not(test))]
-fn run_wayland_portal_capture(
+fn is_portal_cancelled(err: &anyhow::Error) -> bool {
+    matches!(
+        err.downcast_ref::<ashpd::Error>(),
+        Some(ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled))
+    )
+}
+
+#[cfg(not(test))]
+fn is_portal_not_found(err: &anyhow::Error) -> bool {
+    matches!(err.downcast_ref::<ashpd::Error>(), Some(ashpd::Error::PortalNotFound(_)))
+}
+
+#[cfg(not(test))]
+fn open_wayland_portal_stream(
     window: bool,
     cursor: bool,
-    fps: u32,
+    restore_token: Option<&str>,
+) -> anyhow::Result<(
+    std::os::fd::OwnedFd,
+    u32,
+    Option<String>,
+    ashpd::desktop::Session<ashpd::desktop::screencast::Screencast>,
+)> {
+    use ashpd::desktop::PersistMode;
+    use ashpd::desktop::screencast::{Screencast, SelectSourcesOptions, SourceType};
+    use ashpd::enumflags2::BitFlags;
+
+    pollster::block_on(async {
+        let proxy = Screencast::new().await?;
+        let source_type = if window { SourceType::Window } else { SourceType::Monitor };
+        if let Ok(available_types) = proxy.available_source_types().await
+            && !available_types.contains(source_type)
+        {
+            anyhow::bail!(
+                "El portal ScreenCast no admite captura de {} (disponibles: {available_types:?})",
+                if window { "ventanas" } else { "pantallas" }
+            );
+        }
+        let cursor_mode = match proxy.available_cursor_modes().await {
+            Ok(available) => select_cursor_mode(cursor, available),
+            Err(_) => Some(if cursor {
+                ashpd::desktop::screencast::CursorMode::Embedded
+            } else {
+                ashpd::desktop::screencast::CursorMode::Hidden
+            }),
+        };
+
+        let session = proxy.create_session(Default::default()).await?;
+        let mut opts = SelectSourcesOptions::default()
+            .set_sources(BitFlags::from(source_type))
+            .set_multiple(false);
+        if let Some(mode) = cursor_mode {
+            opts = opts.set_cursor_mode(mode);
+        }
+        if proxy.version() >= 4 {
+            opts = opts.set_persist_mode(PersistMode::Application);
+            if let Some(tok) = restore_token {
+                opts = opts.set_restore_token(tok);
+            }
+        }
+
+        let select_res = proxy.select_sources(&session, opts).await;
+        if let Err(e) = select_res.and_then(|r| r.response()) {
+            let _ = session.close().await;
+            return Err(e.into());
+        }
+        let response = match proxy.start(&session, None, Default::default()).await.and_then(|r| r.response()) {
+            Ok(resp) => resp,
+            Err(e) => {
+                let _ = session.close().await;
+                return Err(e.into());
+            }
+        };
+        let Some(stream) = response.streams().first() else {
+            let _ = session.close().await;
+            anyhow::bail!("El portal no devolvió ningún stream de pantalla");
+        };
+        let node_id = stream.pipe_wire_node_id();
+        log::info!(
+            "Portal Wayland listo: node_id={node_id}, tipo={:?}, tamaño={:?}, pos={:?}",
+            stream.source_type(),
+            stream.size(),
+            stream.position()
+        );
+        let new_token = response.restore_token().map(str::to_owned);
+        let fd = match proxy.open_pipe_wire_remote(&session, Default::default()).await {
+            Ok(fd) => fd,
+            Err(e) => {
+                let _ = session.close().await;
+                return Err(e.into());
+            }
+        };
+        Ok::<_, anyhow::Error>((fd, node_id, new_token, session))
+    })
+}
+
+#[cfg(not(test))]
+fn run_wayland_portal_capture(
+    window: bool,
+    portal_key: &str,
+    cursor: bool,
     slot: &Arc<FrameSlot>,
     stop: &Arc<AtomicBool>,
 ) -> anyhow::Result<()> {
-    use ashpd::desktop::PersistMode;
-    use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType};
     use std::os::fd::AsRawFd;
 
-    let (fd, node_id, _session) = pollster::block_on(async {
-        let proxy = Screencast::new().await?;
-        let session = proxy.create_session(Default::default()).await?;
-        let source_type = if window { SourceType::Window } else { SourceType::Monitor };
-        let cursor_mode = if cursor { CursorMode::Embedded } else { CursorMode::Hidden };
-        proxy
-            .select_sources(
-                &session,
-                SelectSourcesOptions::default()
-                    .set_sources(source_type | source_type)
-                    .set_cursor_mode(cursor_mode)
-                    .set_persist_mode(PersistMode::ExplicitlyRevoked),
-            )
-            .await?
-            .response()?;
-        let response = proxy.start(&session, None, Default::default()).await?.response()?;
-        let stream = response
-            .streams()
-            .first()
-            .ok_or_else(|| anyhow::anyhow!("El portal no devolvió ningún stream de pantalla"))?;
-        let node_id = stream.pipe_wire_node_id();
-        let fd = proxy.open_pipe_wire_remote(&session, Default::default()).await?;
-        Ok::<_, anyhow::Error>((fd, node_id, session))
-    })?;
+    let label = if window { "Captura Wayland (ventana)" } else { "Captura Wayland (pantalla)" };
+    let cached_token = portal_tokens().lock().get(portal_key).cloned();
+    if cached_token.is_some() {
+        log::info!("{label}: intentando restaurar sesión del portal ({portal_key})");
+    } else {
+        log::info!("{label}: abriendo selector de XDG Desktop Portal ({portal_key})");
+    }
 
-    let pipeline = gst::Pipeline::new();
-    let src = gst::ElementFactory::make("pipewiresrc")
-        .property("fd", fd.as_raw_fd())
-        .property("path", node_id.to_string())
-        .property("do-timestamp", true)
-        .build()?;
-    let convert = gst::ElementFactory::make("videoconvert").build()?;
-    let caps = gst::ElementFactory::make("capsfilter").build()?;
-    caps.set_property(
-        "caps",
-        gst::Caps::builder("video/x-raw")
-            .field("format", "BGRA")
-            .field("framerate", gst::FractionRange::new(gst::Fraction::new(1, 1), gst::Fraction::new(fps as i32, 1)))
-            .build(),
-    );
-    let appsink = gst_app::AppSink::builder()
-        .sync(false)
-        .max_buffers(2)
-        .drop(true)
-        .build();
+    let (fd, node_id, new_token, session) = match open_wayland_portal_stream(window, cursor, cached_token.as_deref()) {
+        Ok(ok) => ok,
+        Err(e) if cached_token.is_some() && !is_portal_cancelled(&e) && !is_portal_not_found(&e) => {
+            log::warn!("{label}: no se pudo restaurar la sesión previa ({e:#}); abriendo selector nuevo");
+            portal_tokens().lock().remove(portal_key);
+            if stop.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            open_wayland_portal_stream(window, cursor, None)?
+        }
+        Err(e) => return Err(e),
+    };
 
-    pipeline.add_many([&src, &convert, &caps, appsink.upcast_ref()])?;
-    gst::Element::link_many([&src, &convert, &caps, appsink.upcast_ref()])?;
-    pipeline.set_state(gst::State::Playing)?;
+    if let Some(tok) = new_token {
+        portal_tokens().lock().insert(portal_key.to_owned(), tok);
+    }
 
-    pump_video_appsink(&appsink, slot, stop);
+    if stop.load(Ordering::Relaxed) {
+        drop(fd);
+        let _ = pollster::block_on(session.close());
+        return Ok(());
+    }
 
-    let _ = pipeline.set_state(gst::State::Null);
-    Ok(())
+    let result: anyhow::Result<()> = (|| {
+        let pipeline = gst::Pipeline::new();
+        let src = gst::ElementFactory::make("pipewiresrc")
+            .property("fd", fd.as_raw_fd())
+            .property("path", node_id.to_string())
+            .property("do-timestamp", true)
+            .build()
+            .map_err(|e| anyhow::anyhow!("Falta el plugin GStreamer `pipewiresrc` (instala gst-plugin-pipewire): {e}"))?;
+        let queue = make_leaky_capture_queue()?;
+        let convert = gst::ElementFactory::make("videoconvert").build()?;
+        let caps = gst::ElementFactory::make("capsfilter").build()?;
+        caps.set_property("caps", video_capture_caps());
+        let appsink = gst_app::AppSink::builder()
+            .sync(false)
+            .max_buffers(1)
+            .drop(true)
+            .enable_last_sample(false)
+            .build();
+
+        pipeline.add_many([&src, &queue, &convert, &caps, appsink.upcast_ref()])?;
+        gst::Element::link_many([&src, &queue, &convert, &caps, appsink.upcast_ref()])?;
+        if let Err(e) = pipeline.set_state(gst::State::Playing) {
+            let _ = pipeline.set_state(gst::State::Null);
+            anyhow::bail!("No se pudo arrancar el pipeline PipeWire: {e:?}");
+        }
+
+        let pump_err = pump_video_appsink(&pipeline, &appsink, slot, stop, true, label);
+        let _ = pipeline.set_state(gst::State::Null);
+        if let Some(err) = pump_err {
+            anyhow::bail!("{err}");
+        }
+        Ok(())
+    })();
+
+    drop(fd);
+    let _ = pollster::block_on(session.close());
+    result
 }
 
+#[cfg(not(test))]
 fn run_x11_capture(window_id: Option<u32>, cursor: bool, fps: u32, slot: &Arc<FrameSlot>, stop: &Arc<AtomicBool>) {
+    let label = if window_id.is_some() { "Captura X11 (ventana)" } else { "Captura X11 (pantalla)" };
     let Ok(src) = gst::ElementFactory::make("ximagesrc").build() else {
-        log::warn!("Plugin GStreamer `ximagesrc` no disponible");
+        log::warn!("{label}: plugin GStreamer `ximagesrc` no disponible");
         return;
     };
     src.set_property("use-damage", false);
@@ -372,6 +604,7 @@ fn run_x11_capture(window_id: Option<u32>, cursor: bool, fps: u32, slot: &Arc<Fr
     if let Some(wid) = window_id {
         src.set_property("xid", u64::from(wid));
     }
+    let Ok(queue) = make_leaky_capture_queue() else { return };
     let Ok(convert) = gst::ElementFactory::make("videoconvert").build() else { return };
     let Ok(caps) = gst::ElementFactory::make("capsfilter").build() else { return };
     caps.set_property(
@@ -381,21 +614,70 @@ fn run_x11_capture(window_id: Option<u32>, cursor: bool, fps: u32, slot: &Arc<Fr
             .field("framerate", gst::Fraction::new(fps as i32, 1))
             .build(),
     );
-    let appsink = gst_app::AppSink::builder().sync(false).max_buffers(2).drop(true).build();
+    let appsink = gst_app::AppSink::builder()
+        .sync(false)
+        .max_buffers(1)
+        .drop(true)
+        .enable_last_sample(false)
+        .build();
     let pipeline = gst::Pipeline::new();
-    if pipeline.add_many([&src, &convert, &caps, appsink.upcast_ref()]).is_err()
-        || gst::Element::link_many([&src, &convert, &caps, appsink.upcast_ref()]).is_err()
-        || pipeline.set_state(gst::State::Playing).is_err()
+    if pipeline.add_many([&src, &queue, &convert, &caps, appsink.upcast_ref()]).is_err()
+        || gst::Element::link_many([&src, &queue, &convert, &caps, appsink.upcast_ref()]).is_err()
     {
-        log::warn!("No se pudo arrancar la captura X11");
+        log::warn!("{label}: no se pudieron enlazar los elementos GStreamer");
         return;
     }
-    pump_video_appsink(&appsink, slot, stop);
+    if let Err(e) = pipeline.set_state(gst::State::Playing) {
+        log::warn!("{label}: no se pudo arrancar la captura X11 ({e:?})");
+        let _ = pipeline.set_state(gst::State::Null);
+        return;
+    }
+    if let Some(err) = pump_video_appsink(&pipeline, &appsink, slot, stop, true, label) {
+        log::warn!("{label}: {err}");
+    }
     let _ = pipeline.set_state(gst::State::Null);
 }
 
-fn pump_video_appsink(appsink: &gst_app::AppSink, slot: &Arc<FrameSlot>, stop: &Arc<AtomicBool>) {
+fn drain_bus_messages(bus: &gst::Bus, label: &str) -> Result<bool, String> {
+    while let Some(msg) = bus.pop() {
+        match msg.view() {
+            gst::MessageView::Error(err) => {
+                let debug = err.debug().unwrap_or_default();
+                return Err(format!("error GStreamer: {} ({debug})", err.error()));
+            }
+            gst::MessageView::Warning(warn) => {
+                let debug = warn.debug().unwrap_or_default();
+                log::warn!("{label}: aviso GStreamer: {} ({debug})", warn.error());
+            }
+            gst::MessageView::Eos(_) => {
+                log::info!("{label}: fin del stream (EOS)");
+                return Ok(true);
+            }
+            _ => {}
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(not(test))]
+fn pump_video_appsink(
+    pipeline: &gst::Pipeline,
+    appsink: &gst_app::AppSink,
+    slot: &Arc<FrameSlot>,
+    stop: &Arc<AtomicBool>,
+    force_opaque: bool,
+    label: &str,
+) -> Option<String> {
+    let bus = pipeline.bus();
+    let mut got_first = false;
     while !stop.load(Ordering::Relaxed) {
+        if let Some(bus) = &bus {
+            match drain_bus_messages(bus, label) {
+                Ok(true) => return None,
+                Ok(false) => {}
+                Err(err) => return Some(err),
+            }
+        }
         let Some(sample) = appsink.try_pull_sample(gst::ClockTime::from_mseconds(100)) else {
             continue;
         };
@@ -415,22 +697,20 @@ fn pump_video_appsink(appsink: &gst_app::AppSink, slot: &Arc<FrameSlot>, stop: &
         }
         let Ok(data) = frame.plane_data(0) else { continue };
         let stride = frame.plane_stride()[0] as usize;
-        let row_bytes = w * 4;
-        let mut bgra = vec![0u8; row_bytes * h];
-        for y in 0..h {
-            let s0 = y * stride;
-            let d0 = y * row_bytes;
-            if s0 + row_bytes <= data.len() {
-                bgra[d0..d0 + row_bytes].copy_from_slice(&data[s0..s0 + row_bytes]);
-            }
+        let bgra = copy_bgra_frame(data, stride, w, h, force_opaque);
+        if !got_first {
+            got_first = true;
+            log::info!("{label}: primer frame recibido ({w}×{h})");
         }
         if let Some(pb) = PixelBuffer::from_bgra(w, h, bgra) {
             slot.publish(pb);
         }
     }
+    None
 }
 
 fn run_system_audio(audio: Arc<AudioInput>, stop: Arc<AtomicBool>) {
+    let label = "Audio del sistema (PipeWire)";
     if gst::init().is_err() {
         return;
     }
@@ -443,7 +723,7 @@ fn run_system_audio(audio: Arc<AudioInput>, stop: Arc<AtomicBool>) {
             el
         }
         Err(_) => {
-            log::warn!("Audio del sistema: falta el plugin GStreamer `pipewiresrc`");
+            log::warn!("{label}: falta el plugin GStreamer `pipewiresrc`");
             return;
         }
     };
@@ -457,16 +737,33 @@ fn run_system_audio(audio: Arc<AudioInput>, stop: Arc<AtomicBool>) {
     let Ok(audio_caps) = out_info.to_caps() else { return };
     caps.set_property("caps", &audio_caps);
 
-    let appsink = gst_app::AppSink::builder().sync(false).max_buffers(8).drop(true).build();
+    let appsink = gst_app::AppSink::builder()
+        .sync(false)
+        .max_buffers(8)
+        .drop(true)
+        .enable_last_sample(false)
+        .build();
     if pipeline.add_many([&src, &conv, &resample, &caps, appsink.upcast_ref()]).is_err()
         || gst::Element::link_many([&src, &conv, &resample, &caps, appsink.upcast_ref()]).is_err()
         || pipeline.set_state(gst::State::Playing).is_err()
     {
-        log::warn!("No se pudo iniciar la captura de audio del sistema via PipeWire");
+        log::warn!("{label}: no se pudo iniciar la captura de audio del sistema via PipeWire");
+        let _ = pipeline.set_state(gst::State::Null);
         return;
     }
+    let bus = pipeline.bus();
     let mut pcm = Vec::<f32>::new();
     while !stop.load(Ordering::Relaxed) {
+        if let Some(bus) = &bus {
+            match drain_bus_messages(bus, label) {
+                Ok(true) => break,
+                Ok(false) => {}
+                Err(err) => {
+                    log::warn!("{label}: {err}");
+                    break;
+                }
+            }
+        }
         let Some(sample) = appsink.try_pull_sample(gst::ClockTime::from_mseconds(100)) else {
             continue;
         };
@@ -712,3 +1009,94 @@ fn run_cpal_mic(wanted_id: Option<&str>, input: Arc<AudioInput>, stop: Arc<Atomi
         std::thread::sleep(Duration::from_millis(50));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn detects_wayland_from_display_or_session_type() {
+        assert!(!is_wayland_env(None, None));
+        assert!(!is_wayland_env(Some(OsStr::new("")), Some(OsStr::new("x11"))));
+        assert!(is_wayland_env(Some(OsStr::new("wayland-0")), None));
+        assert!(is_wayland_env(Some(OsStr::new("wayland-1")), Some(OsStr::new("x11"))));
+        assert!(is_wayland_env(None, Some(OsStr::new("wayland"))));
+        assert!(is_wayland_env(None, Some(OsStr::new(" Wayland "))));
+    }
+
+    #[test]
+    fn wayland_window_ids_are_unique_and_high_bit() {
+        let a = next_wayland_window_id();
+        let b = next_wayland_window_id();
+        assert_ne!(a, 0);
+        assert_ne!(b, 0);
+        assert_ne!(a, b);
+        assert!(a & 0x8000_0000 != 0);
+        assert!(b & 0x8000_0000 != 0);
+    }
+
+    #[test]
+    fn forget_capture_clears_matching_portal_token() {
+        let display = crate::config::SourceKind::Display {
+            display_id: 1,
+            show_cursor: true,
+            uuid: Some("DP-1".into()),
+        };
+        let window = crate::config::SourceKind::Window { window_id: 0x8000_0042, title: "App".into() };
+        portal_tokens().lock().insert(portal_key_for_display(&DisplayRef::of(1, Some("dp-1"))), "tok-d".into());
+        portal_tokens().lock().insert(portal_key_for_window(0x8000_0042), "tok-w".into());
+
+        forget_capture(&display);
+        assert!(!portal_tokens().lock().contains_key("display:uuid:dp-1"));
+        assert_eq!(portal_tokens().lock().get("window:2147483714").map(String::as_str), Some("tok-w"));
+
+        forget_capture(&window);
+        assert!(!portal_tokens().lock().contains_key("window:2147483714"));
+    }
+
+    #[test]
+    fn selects_supported_cursor_mode() {
+        use ashpd::desktop::screencast::CursorMode;
+        use ashpd::enumflags2::BitFlags;
+
+        let all = CursorMode::Hidden | CursorMode::Embedded | CursorMode::Metadata;
+        assert_eq!(select_cursor_mode(true, all), Some(CursorMode::Embedded));
+        assert_eq!(select_cursor_mode(false, all), Some(CursorMode::Hidden));
+        assert_eq!(select_cursor_mode(true, CursorMode::Hidden | CursorMode::Metadata), Some(CursorMode::Metadata));
+        assert_eq!(select_cursor_mode(false, BitFlags::from(CursorMode::Embedded)), Some(CursorMode::Embedded));
+        assert_eq!(select_cursor_mode(true, BitFlags::empty()), None);
+    }
+
+    #[test]
+    fn copy_bgra_frame_handles_stride_and_forces_opaque_alpha() {
+        // 2x2 frame con stride 12 (4 bytes de padding por fila) y alfa inicial 0.
+        let src = vec![
+            10, 20, 30, 0, 40, 50, 60, 128, 0xAA, 0xBB, 0xCC, 0xDD,
+            70, 80, 90, 0, 100, 110, 120, 10, 0xEE, 0xFF, 0x11, 0x22,
+        ];
+        let opaque = copy_bgra_frame(&src, 12, 2, 2, true);
+        assert_eq!(
+            opaque,
+            vec![
+                10, 20, 30, 255, 40, 50, 60, 255,
+                70, 80, 90, 255, 100, 110, 120, 255,
+            ]
+        );
+        let preserved = copy_bgra_frame(&src, 12, 2, 2, false);
+        assert_eq!(preserved[3], 0);
+        assert_eq!(preserved[7], 128);
+        assert_eq!(preserved[15], 10);
+    }
+
+    #[test]
+    fn capture_caps_omits_framerate_restriction() {
+        let _ = gst::init();
+        let caps = video_capture_caps();
+        let s = caps.structure(0).expect("caps structure");
+        assert_eq!(s.name(), "video/x-raw");
+        assert_eq!(s.get::<&str>("format").ok(), Some("BGRA"));
+        assert!(!s.has_field("framerate"));
+    }
+}
+

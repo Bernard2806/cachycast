@@ -138,6 +138,24 @@ pub fn add_source(m: &mut MainView, kind: NewSource, window: &mut Window, cx: &m
             .detach();
         }
         NewSource::Display | NewSource::Window | NewSource::Camera => {
+            #[cfg(target_os = "linux")]
+            if kind == NewSource::Window && devices::is_wayland() {
+                let source_kind = SourceKind::Window {
+                    window_id: devices::next_wayland_window_id(),
+                    title: tr("Ventana (Wayland)", "Window (Wayland)").into(),
+                };
+                let id = m.add_source(tr("Ventana", "Window").into(), source_kind, cx);
+                m.fit_to_canvas(id, cx);
+                window.push_notification(
+                    Notification::info(tr(
+                        "Elige la ventana que quieres capturar en el diálogo del sistema.",
+                        "Choose the window to capture in the system dialog.",
+                    ))
+                    .title(tr("Captura de ventana (Wayland)", "Window capture (Wayland)")),
+                    cx,
+                );
+                return;
+            }
             if kind != NewSource::Camera && !devices::screen_permission() {
                 devices::request_screen_permission();
                 window.push_notification(
@@ -305,6 +323,17 @@ fn pick_device(m: &mut MainView, kind: NewSource, found: Devices, window: &mut W
         let Some(choice) = choices.into_iter().next() else { return };
         let id = m.add_source(choice.name, choice.kind, cx);
         m.fit_to_canvas(id, cx);
+        #[cfg(target_os = "linux")]
+        if devices::is_wayland() {
+            window.push_notification(
+                Notification::info(tr(
+                    "Elige la pantalla que quieres capturar en el diálogo del sistema.",
+                    "Choose the screen to capture in the system dialog.",
+                ))
+                .title(tr("Captura de pantalla (Wayland)", "Screen capture (Wayland)")),
+                cx,
+            );
+        }
         return;
     }
     let main = cx.entity().downgrade();
@@ -321,6 +350,7 @@ fn pick_device(m: &mut MainView, kind: NewSource, found: Devices, window: &mut W
                 .hover(|s| s.bg(palette::row_hover()))
                 .on_click(move |_, window, cx| {
                     let choice = choice2.clone();
+                    let is_display = matches!(choice.kind, SourceKind::Display { .. });
                     main.update(cx, |m, cx| {
                         let fit = !matches!(choice.kind, SourceKind::Camera { .. });
                         let id = m.add_source(choice.name, choice.kind, cx);
@@ -329,6 +359,18 @@ fn pick_device(m: &mut MainView, kind: NewSource, found: Devices, window: &mut W
                         }
                     })
                     .ok();
+                    #[cfg(target_os = "linux")]
+                    if is_display && devices::is_wayland() {
+                        window.push_notification(
+                            Notification::info(tr(
+                                "Elige la pantalla que quieres capturar en el diálogo del sistema.",
+                                "Choose the screen to capture in the system dialog.",
+                            ))
+                            .title(tr("Captura de pantalla (Wayland)", "Screen capture (Wayland)")),
+                            cx,
+                        );
+                    }
+                    let _ = is_display;
                     window.close_dialog(cx);
                 })
                 .child(div().text_sm().truncate().child(choice.title.clone()))
@@ -1514,12 +1556,55 @@ impl SourceEditor {
             .label(tr("Mostrar cursor", "Show cursor"))
             .checked(cursor)
             .on_change(cx.listener(|this, on: &bool, _, cx| this.set_cursor(*on, cx)));
+        let repick = {
+            #[cfg(target_os = "linux")]
+            {
+                let id = self.source_id;
+                devices::is_wayland().then(|| {
+                    Button::new("screen-repick")
+                        .small()
+                        .outline()
+                        .label(tr("Volver a elegir", "Choose again"))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.main.update(cx, |m, _| m.reload_source(id)).ok();
+                        }))
+                })
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                None::<Button>
+            }
+        };
         row(
             "Monitor",
             v_flex()
                 .gap_1()
-                .child(h_flex().gap_4().child(picker).child(cursor))
+                .child(h_flex().gap_4().child(picker).child(cursor).children(repick))
                 .when_some(detail, |el, detail| el.child(div().text_xs().text_color(muted).child(detail))),
+            app,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn window_row(&self, cx: &Context<Self>) -> Div {
+        let app: &App = cx;
+        let muted = app.theme().muted_foreground;
+        let id = self.source_id;
+        let repick = Button::new("window-repick")
+            .small()
+            .outline()
+            .label(tr("Volver a elegir", "Choose again"))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.main.update(cx, |m, _| m.reload_source(id)).ok();
+            }));
+        row(
+            tr("Ventana", "Window"),
+            v_flex().gap_1().child(h_flex().gap_2().child(repick)).child(
+                div().text_xs().text_color(muted).child(tr(
+                    "En Wayland la ventana se elige en el diálogo del sistema.",
+                    "On Wayland the window is selected in the system dialog.",
+                )),
+            ),
             app,
         )
     }
@@ -1860,6 +1945,8 @@ impl Render for SourceEditor {
             Some(SourceKind::Display { display_id, show_cursor, uuid }) => {
                 Some(self.screen_row(*display_id, uuid.as_deref(), *show_cursor, cx))
             }
+            #[cfg(target_os = "linux")]
+            Some(SourceKind::Window { .. }) if devices::is_wayland() => Some(self.window_row(cx)),
             _ => None,
         };
         let app: &App = cx;

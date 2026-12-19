@@ -847,6 +847,8 @@ impl Engine {
 
     /// Cierra y vuelve a abrir la captura de una fuente (recargar una página).
     pub fn restart_capture(&self, kind: &SourceKind) {
+        #[cfg(target_os = "linux")]
+        super::devices::forget_capture(kind);
         if let Some(key) = CaptureKey::for_source(kind) {
             if let Some(removed) = self.inner.captures.lock().remove(&key) {
                 platform::process::spawn_detached("midulive-close-capture", move || drop(removed));

@@ -324,19 +324,32 @@ impl MetalResources {
             backends: wgpu::Backends::VULKAN | wgpu::Backends::GL,
             ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        let adapter = match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             ..Default::default()
-        }))
-        .ok()?;
+        })) {
+            Ok(adapter) => adapter,
+            Err(e) => {
+                log::error!("Compositor Vulkan: no se encontró adaptador GPU ({e})");
+                return None;
+            }
+        };
         let adapter_name = adapter.get_info().name;
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        let (device, queue) = match pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("midulive-compositor"),
             required_features: wgpu::Features::empty(),
             required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
             ..Default::default()
-        }))
-        .ok()?;
+        })) {
+            Ok(pair) => pair,
+            Err(e) => {
+                log::error!("Compositor Vulkan: no se pudo abrir el dispositivo '{adapter_name}' ({e})");
+                return None;
+            }
+        };
+        device.on_uncaptured_error(Arc::new(|err| {
+            log::error!("Compositor Vulkan (error no capturado): {err}");
+        }));
 
         let layer_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("layer-shader"),
@@ -1674,8 +1687,25 @@ impl Compositor {
             uv_slice.map_async(wgpu::MapMode::Read, |_| {});
             let _ = self.gpu.device.poll(wgpu::PollType::wait_indefinitely());
             {
-                let y_view = y_slice.get_mapped_range().ok()?;
-                let uv_view = uv_slice.get_mapped_range().ok()?;
+                let y_view = match y_slice.get_mapped_range() {
+                    Ok(v) => v,
+                    Err(e) => {
+                        log::error!("Compositor Vulkan: error mapeando plano Y ({e})");
+                        targets.y_readback.unmap();
+                        targets.cbcr_readback.unmap();
+                        return None;
+                    }
+                };
+                let uv_view = match uv_slice.get_mapped_range() {
+                    Ok(v) => v,
+                    Err(e) => {
+                        log::error!("Compositor Vulkan: error mapeando plano CbCr ({e})");
+                        drop(y_view);
+                        targets.y_readback.unmap();
+                        targets.cbcr_readback.unmap();
+                        return None;
+                    }
+                };
                 let mut lock = dst.lock()?;
                 if let Some(p0) = lock.plane_mut(0) {
                     copy_rows(&y_view, targets.y_bpr as usize, p0.data, p0.stride, dst_w as usize, dst_h as usize);
@@ -1699,7 +1729,14 @@ impl Compositor {
             slice.map_async(wgpu::MapMode::Read, |_| {});
             let _ = self.gpu.device.poll(wgpu::PollType::wait_indefinitely());
             {
-                let view = slice.get_mapped_range().ok()?;
+                let view = match slice.get_mapped_range() {
+                    Ok(v) => v,
+                    Err(e) => {
+                        log::error!("Compositor Vulkan: error mapeando preview BGRA ({e})");
+                        targets.bgra_readback.unmap();
+                        return None;
+                    }
+                };
                 let mut lock = dst.lock()?;
                 if let Some(p0) = lock.plane_mut(0) {
                     copy_rows(&view, targets.bgra_bpr as usize, p0.data, p0.stride, dst_w as usize * 4, dst_h as usize);
@@ -1720,7 +1757,14 @@ impl Compositor {
             slice.map_async(wgpu::MapMode::Read, |_| {});
             let _ = self.gpu.device.poll(wgpu::PollType::wait_indefinitely());
             {
-                let view = slice.get_mapped_range().ok()?;
+                let view = match slice.get_mapped_range() {
+                    Ok(v) => v,
+                    Err(e) => {
+                        log::error!("Compositor Vulkan: error mapeando preview escalado ({e})");
+                        pt.readback.unmap();
+                        return None;
+                    }
+                };
                 let mut lock = dst.lock()?;
                 if let Some(p0) = lock.plane_mut(0) {
                     copy_rows(&view, pt.bpr as usize, p0.data, p0.stride, pw as usize * 4, ph as usize);

@@ -72,8 +72,8 @@ fn play(path: &str, slot: &Arc<FrameSlot>, control: &Arc<VideoControl>, stop: &A
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        run_once(&uri, slot, control, stop, active);
-        if stop.load(Ordering::Relaxed) || !control.looping.load(Ordering::Relaxed) {
+        let ok = run_once(&uri, slot, control, stop, active);
+        if !ok || stop.load(Ordering::Relaxed) || !control.looping.load(Ordering::Relaxed) {
             break;
         }
     }
@@ -85,19 +85,20 @@ fn run_once(
     control: &Arc<VideoControl>,
     stop: &Arc<AtomicBool>,
     active: &Arc<AtomicBool>,
-) {
+) -> bool {
     let pipeline = gst::Pipeline::new();
     let Ok(decode) = gst::ElementFactory::make("uridecodebin").property("uri", uri).build() else {
-        return;
+        log::warn!("Vídeo: falta el plugin GStreamer `uridecodebin`");
+        return false;
     };
-    let Ok(vq) = gst::ElementFactory::make("queue").build() else { return };
-    let Ok(vconv) = gst::ElementFactory::make("videoconvert").build() else { return };
+    let Ok(vq) = gst::ElementFactory::make("queue").build() else { return false };
+    let Ok(vconv) = gst::ElementFactory::make("videoconvert").build() else { return false };
     let vsink = gst_app::AppSink::builder().sync(true).max_buffers(4).build();
     vsink.set_caps(Some(&gst::Caps::builder("video/x-raw").field("format", "BGRA").build()));
 
-    let Ok(aq) = gst::ElementFactory::make("queue").build() else { return };
-    let Ok(aconv) = gst::ElementFactory::make("audioconvert").build() else { return };
-    let Ok(aresample) = gst::ElementFactory::make("audioresample").build() else { return };
+    let Ok(aq) = gst::ElementFactory::make("queue").build() else { return false };
+    let Ok(aconv) = gst::ElementFactory::make("audioconvert").build() else { return false };
+    let Ok(aresample) = gst::ElementFactory::make("audioresample").build() else { return false };
     let asink = gst_app::AppSink::builder().sync(true).max_buffers(8).build();
     if let Ok(info) = gst_audio::AudioInfo::builder(gst_audio::AudioFormat::F32le, SAMPLE_RATE, 2)
         .layout(gst_audio::AudioLayout::Interleaved)
@@ -120,12 +121,12 @@ fn run_once(
         ])
         .is_err()
     {
-        return;
+        return false;
     }
     if gst::Element::link_many([&vq, &vconv, vsink.upcast_ref()]).is_err()
         || gst::Element::link_many([&aq, &aconv, &aresample, asink.upcast_ref()]).is_err()
     {
-        return;
+        return false;
     }
 
     let vq_weak = vq.downgrade();
@@ -215,22 +216,35 @@ fn run_once(
             .build(),
     );
 
-    if pipeline.set_state(gst::State::Playing).is_err() {
-        return;
+    if let Err(e) = pipeline.set_state(gst::State::Playing) {
+        log::warn!("Vídeo ({uri}): no se pudo iniciar la reproducción ({e:?})");
+        let _ = pipeline.set_state(gst::State::Null);
+        return false;
     }
     let Some(bus) = pipeline.bus() else {
         let _ = pipeline.set_state(gst::State::Null);
-        return;
+        return false;
     };
+    let mut ok = true;
     while !stop.load(Ordering::Relaxed) {
         if let Some(msg) = bus.timed_pop(gst::ClockTime::from_mseconds(50)) {
             match msg.view() {
-                gst::MessageView::Eos(_) | gst::MessageView::Error(_) => break,
+                gst::MessageView::Eos(_) => break,
+                gst::MessageView::Error(err) => {
+                    log::warn!(
+                        "Vídeo ({uri}): error GStreamer: {} ({})",
+                        err.error(),
+                        err.debug().unwrap_or_default()
+                    );
+                    ok = false;
+                    break;
+                }
                 _ => {}
             }
         }
     }
     let _ = pipeline.set_state(gst::State::Null);
+    ok
 }
 
 fn file_uri(path: &str) -> Option<String> {
