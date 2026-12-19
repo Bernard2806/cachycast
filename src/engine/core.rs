@@ -394,6 +394,8 @@ struct Inner {
     gpu: Mutex<GpuSampler>,
     /// Con qué compone el compositor (lo actualiza su hilo).
     renderer: Mutex<Renderer>,
+    /// Hilo del compositor: se espera al apagar para liberar GPU/NVENC antes de salir.
+    compositor_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     enhanced: enhanced_session::Shared,
 }
 
@@ -637,6 +639,7 @@ impl Engine {
             cpu: Mutex::new(CpuSampler::default()),
             gpu: Mutex::new(GpuSampler::default()),
             renderer: Mutex::new(Renderer::Pending),
+            compositor_thread: Mutex::new(None),
             enhanced: enhanced_session::Shared::default(),
         });
         // VideoToolbox puede tardar en aplicar un bitrate. El compositor sólo
@@ -659,10 +662,11 @@ impl Engine {
             })
             .expect("spawn bitrate thread");
         let weak = Arc::downgrade(&inner);
-        std::thread::Builder::new()
+        let compositor_thread = std::thread::Builder::new()
             .name("midulive-compositor".into())
             .spawn(move || compositor_loop(weak, adapt_tx))
             .expect("spawn compositor thread");
+        *inner.compositor_thread.lock() = Some(compositor_thread);
         let engine = Self { inner };
         engine.inner.sync_captures();
         engine.apply_audio(&config.audio);
@@ -1544,6 +1548,10 @@ impl Engine {
         self.stop_stream();
         self.stop_record();
         self.inner.running.store(false, Ordering::Relaxed);
+        // Esperar al compositor evita carreras entre `libnvcuvid`/Vulkan y `exit(0)`.
+        if let Some(handle) = self.inner.compositor_thread.lock().take() {
+            let _ = handle.join();
+        }
         self.inner.mixer.shutdown();
         self.inner.captures.lock().clear();
         *self.inner.capture_slots.lock() = Arc::default();

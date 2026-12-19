@@ -302,6 +302,18 @@ fn portal_key_for_window(window_id: u32) -> String {
     format!("window:{window_id}")
 }
 
+fn should_cache_portal_token(stop: bool) -> bool {
+    !stop
+}
+
+fn store_portal_token(portal_key: &str, token: Option<String>, stop: bool) {
+    if should_cache_portal_token(stop)
+        && let Some(tok) = token
+    {
+        portal_tokens().lock().insert(portal_key.to_owned(), tok);
+    }
+}
+
 /// Olvida el `restore_token` en memoria de una fuente de pantalla/ventana para que
 /// al recargarla se vuelva a abrir el selector del sistema en Wayland.
 pub fn forget_capture(kind: &crate::config::SourceKind) {
@@ -543,15 +555,12 @@ fn run_wayland_portal_capture(
         Err(e) => return Err(e),
     };
 
-    if let Some(tok) = new_token {
-        portal_tokens().lock().insert(portal_key.to_owned(), tok);
-    }
-
     if stop.load(Ordering::Relaxed) {
         drop(fd);
         let _ = pollster::block_on(session.close());
         return Ok(());
     }
+    store_portal_token(portal_key, new_token, false);
 
     let result: anyhow::Result<()> = (|| {
         let pipeline = gst::Pipeline::new();
@@ -575,7 +584,13 @@ fn run_wayland_portal_capture(
         pipeline.add_many([&src, &queue, &convert, &caps, appsink.upcast_ref()])?;
         gst::Element::link_many([&src, &queue, &convert, &caps, appsink.upcast_ref()])?;
         if let Err(e) = pipeline.set_state(gst::State::Playing) {
+            let detail = pipeline
+                .bus()
+                .and_then(|bus| drain_bus_messages(&bus, label).err());
             let _ = pipeline.set_state(gst::State::Null);
+            if let Some(detail) = detail {
+                anyhow::bail!("No se pudo arrancar el pipeline PipeWire: {e:?} ({detail})");
+            }
             anyhow::bail!("No se pudo arrancar el pipeline PipeWire: {e:?}");
         }
 
@@ -628,7 +643,14 @@ fn run_x11_capture(window_id: Option<u32>, cursor: bool, fps: u32, slot: &Arc<Fr
         return;
     }
     if let Err(e) = pipeline.set_state(gst::State::Playing) {
-        log::warn!("{label}: no se pudo arrancar la captura X11 ({e:?})");
+        let detail = pipeline
+            .bus()
+            .and_then(|bus| drain_bus_messages(&bus, label).err());
+        if let Some(detail) = detail {
+            log::warn!("{label}: no se pudo arrancar la captura X11 ({e:?}: {detail})");
+        } else {
+            log::warn!("{label}: no se pudo arrancar la captura X11 ({e:?})");
+        }
         let _ = pipeline.set_state(gst::State::Null);
         return;
     }
@@ -745,9 +767,19 @@ fn run_system_audio(audio: Arc<AudioInput>, stop: Arc<AtomicBool>) {
         .build();
     if pipeline.add_many([&src, &conv, &resample, &caps, appsink.upcast_ref()]).is_err()
         || gst::Element::link_many([&src, &conv, &resample, &caps, appsink.upcast_ref()]).is_err()
-        || pipeline.set_state(gst::State::Playing).is_err()
     {
-        log::warn!("{label}: no se pudo iniciar la captura de audio del sistema via PipeWire");
+        log::warn!("{label}: no se pudieron enlazar los elementos GStreamer");
+        return;
+    }
+    if let Err(e) = pipeline.set_state(gst::State::Playing) {
+        let detail = pipeline
+            .bus()
+            .and_then(|bus| drain_bus_messages(&bus, label).err());
+        if let Some(detail) = detail {
+            log::warn!("{label}: no se pudo iniciar la captura de audio del sistema via PipeWire ({e:?}: {detail})");
+        } else {
+            log::warn!("{label}: no se pudo iniciar la captura de audio del sistema via PipeWire ({e:?})");
+        }
         let _ = pipeline.set_state(gst::State::Null);
         return;
     }
@@ -1097,6 +1129,17 @@ mod tests {
         assert_eq!(s.name(), "video/x-raw");
         assert_eq!(s.get::<&str>("format").ok(), Some("BGRA"));
         assert!(!s.has_field("framerate"));
+    }
+
+    #[test]
+    fn does_not_cache_portal_token_after_stop() {
+        let key = "window:test-stop-token";
+        portal_tokens().lock().remove(key);
+        store_portal_token(key, Some("stale-tok".into()), true);
+        assert!(!portal_tokens().lock().contains_key(key));
+        store_portal_token(key, Some("fresh-tok".into()), false);
+        assert_eq!(portal_tokens().lock().get(key).map(String::as_str), Some("fresh-tok"));
+        portal_tokens().lock().remove(key);
     }
 }
 

@@ -320,35 +320,43 @@ pub struct MetalResources {
 
 impl MetalResources {
     pub fn prepare() -> Option<Self> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::VULKAN | wgpu::Backends::GL,
-            ..wgpu::InstanceDescriptor::new_without_display_handle()
-        });
-        let adapter = match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            ..Default::default()
-        })) {
-            Ok(adapter) => adapter,
-            Err(e) => {
-                log::error!("Compositor Vulkan: no se encontró adaptador GPU ({e})");
-                return None;
-            }
-        };
+        // Probar Vulkan solo primero: inicializar GL a la vez carga EGL aunque se elija
+        // Vulkan y provoca panics en `khronos-egl` al destruir el contexto en NVIDIA.
+        let (backend_name, adapter, device, queue) = [wgpu::Backends::VULKAN, wgpu::Backends::GL]
+            .into_iter()
+            .find_map(|backends| {
+                let backend_name = if backends == wgpu::Backends::VULKAN { "Vulkan" } else { "GL" };
+                let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+                    backends,
+                    ..wgpu::InstanceDescriptor::new_without_display_handle()
+                });
+                let adapter = match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::HighPerformance,
+                    ..Default::default()
+                })) {
+                    Ok(adapter) => adapter,
+                    Err(e) => {
+                        log::warn!("Compositor {backend_name}: no se encontró adaptador GPU ({e})");
+                        return None;
+                    }
+                };
+                let name = adapter.get_info().name;
+                match pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                    label: Some("midulive-compositor"),
+                    required_features: wgpu::Features::empty(),
+                    required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+                    ..Default::default()
+                })) {
+                    Ok((device, queue)) => Some((backend_name, adapter, device, queue)),
+                    Err(e) => {
+                        log::error!("Compositor {backend_name}: no se pudo abrir el dispositivo '{name}' ({e})");
+                        None
+                    }
+                }
+            })?;
         let adapter_name = adapter.get_info().name;
-        let (device, queue) = match pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("midulive-compositor"),
-            required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
-            ..Default::default()
-        })) {
-            Ok(pair) => pair,
-            Err(e) => {
-                log::error!("Compositor Vulkan: no se pudo abrir el dispositivo '{adapter_name}' ({e})");
-                return None;
-            }
-        };
-        device.on_uncaptured_error(Arc::new(|err| {
-            log::error!("Compositor Vulkan (error no capturado): {err}");
+        device.on_uncaptured_error(Arc::new(move |err| {
+            log::error!("Compositor {backend_name} (error no capturado): {err}");
         }));
 
         let layer_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -495,7 +503,7 @@ impl MetalResources {
         );
         let dummy_tex = dummy.create_view(&Default::default());
 
-        log::info!("Compositor Vulkan inicializado: {adapter_name}");
+        log::info!("Compositor {backend_name} inicializado: {adapter_name}");
         Some(Self {
             device: Arc::new(device),
             queue: Arc::new(queue),

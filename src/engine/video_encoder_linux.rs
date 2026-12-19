@@ -525,7 +525,19 @@ fn build_gst_pipeline(
     ])?;
 
     if let Err(e) = pipeline.set_state(gst::State::Playing) {
+        let detail = pipeline.bus().and_then(|bus| {
+            while let Some(msg) = bus.pop() {
+                if let gst::MessageView::Error(err) = msg.view() {
+                    let debug = err.debug().unwrap_or_default();
+                    return Some(format!("{} ({debug})", err.error()));
+                }
+            }
+            None
+        });
         let _ = pipeline.set_state(gst::State::Null);
+        if let Some(detail) = detail {
+            bail!("set_state(Playing) falló en {encoder_name}: {e:?} ({detail})");
+        }
         bail!("set_state(Playing) falló en {encoder_name}: {e:?}");
     }
 
